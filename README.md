@@ -15,6 +15,25 @@ This system **does not** autonomously exploit targets, submit vulnerability repo
 - [Host preflight](scripts/everest_host_preflight.py): read-only Linux/Docker/`just`/Git/check-out diagnostics. Not proof of successful testing.
 - [Local Everest launcher](scripts/everest_local_devnet.sh): blocked by default; requires an explicitly authorized Linux host, official pinned source checkout, clean tree and `ZEUS_LOCAL_DEVNET_ALLOW_RUN=yes`.
 
+## Read-only staging dashboard
+
+`bounty_discovery_service.py` is a separate, standard-library staging canary
+for the governed GitHub Search intake. It exposes `/`, `/health`, `/status`,
+`/ready`, `/bounties`, `/sources`, `/digest`, and `/receipts`; its bounded
+receipt chain is volatile and does not prove funding, acceptance, or payment.
+
+Run it with:
+
+```sh
+python3 -m unittest discover -s tests -p 'test_bounty_dashboard.py' -v
+python3 -m unittest discover -s tests -p 'test_bounty_discovery_service.py' -v
+PORT=8080 python3 bounty_discovery_service.py
+```
+
+The canary does not test targets, submit reports, control wallets, or send
+payments. Funding and claimability remain unverified until checked against the
+authoritative program and an approved scope.
+
 ## Base Everest execution
 
 The audit competition is [Nov 19 – Dec 1, 2026](https://immunefi.com/audit-competition/audit-comp-base-everest/information/). Relevant official [scope](https://immunefi.com/audit-competition/audit-comp-base-everest/scope/) and [resources](https://immunefi.com/audit-competition/audit-comp-base-everest/resources/) must be rechecked before testing or privately reporting any finding. A runnable PoC is mandatory for accepted reports. The default testing target is the **designated local Everest devnet** at `base/base` v1.6.0-rc.9, commit `689054ee14933cb2ee5bd54eadcd8dacbe1cc517`, using official Production configuration. The competition permits specified component-level proof-system PoCs and certain local forks under its written rules; never test against public sequencer/mainnet endpoints. Known issues, mid-contest fixes, and scope exclusions are not automatically updated by this repository.

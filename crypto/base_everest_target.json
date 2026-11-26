@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "id": "immunefi:audit-comp-base-everest",
+  "name": "Base Everest Audit Competition",
+  "kind": "audit_competition",
+  "start_utc": "2026-11-19T17:00:00Z",
+  "end_utc": "2026-12-01T12:00:00Z",
+  "advertised_total_pool_usd": 250000,
+  "official_information_url": "https://immunefi.com/audit-competition/audit-comp-base-everest/information/",
+  "official_scope_url": "https://immunefi.com/audit-competition/audit-comp-base-everest/scope/",
+  "official_resources_url": "https://immunefi.com/audit-competition/audit-comp-base-everest/resources/",
+  "organ": {
+    "name": "base-everest-hunter",
+    "source_repo": "Garrettc123/zeus-dashboard",
+    "source_path": "organs/base-everest-hunter-organ.yaml",
+    "source_commit": "6773c82fb53b51917af15df2c9077999eb07a23b",
+    "tracking_issue": "https://github.com/Garrettc123/zeus-dashboard/issues/5",
+    "source_review_run": "https://github.com/Garrettc123/ai-swarm-crypto-bounty-system/actions/runs/44675836979",
+    "source_evidence_sha256": "bd29c026aeb9701a4a71db0026158bafe09a2aef77ca5d02ea5926f4113cc2fe"
+  },
+  "targets_to_verify": [
+    {
+      "name": "base/base offchain components",
+      "upstream_repo": "base/base",
+      "pinned_commit": "689054ee14933cb2ee5bd54eadcd8dacbe1cc517",
+      "status": "manual_scope_review_required",
+      "scope_class": "in_scope_offchain"
+    },
+    {
+      "name": "base/reth declared execution-client dependency",
+      "upstream_repo": "base/reth",
+      "pinned_commit": "2b20e42de9c42b51ea0fb56599fda3c2f22640ef",
+      "status": "verify_exact_component_scope_before_testing",
+      "scope_class": "declared_dependency_scope_limited"
+    },
+    {
+      "name": "base/contracts implementation contracts v8.5.0-rc.1",
+      "upstream_repo": "base/contracts",
+      "pinned_commit": "b9b76d97dca3c420098f597ebc65bee4f28001b7",
+      "status": "manual_scope_review_required",
+      "scope_class": "implementation_contracts"
+    },
+    {
+      "name": "base/contract-deployments Base Sepolia deployment and upgrade scripts",
+      "upstream_repo": "base/contract-deployments",
+      "pinned_commit": "e6797dfd6ac03b35d0ddd7eb369ab94bbc5fcd31",
+      "status": "manual_scope_review_required",
+      "scope_class": "in_scope_deployment_scripts"
+    },
+    {
+      "name": "base/nitro-validator TEE attestation contracts and in-repo libraries",
+      "upstream_repo": "base/nitro-validator",
+      "pinned_commit": "0ea0d12366b4fa44f9e07e4755f2ad36561cb674",
+      "status": "manual_scope_review_required",
+      "scope_class": "in_scope_tee_attestation"
+    }
+  ],
+  "testing_environment": "designated_local_everest_devnet_only",
+  "runnable_poc_required": true,
+  "kyc_required_for_payout": true,
+  "verification": {
+    "host_runtime_verified": false,
+    "zeus_run_once_verified": false,
+    "local_devnet_verified": false,
+    "finding_verified": false,
+    "proof_hash": null,
+    "srr_hash": null,
+    "seal_hash": null,
+    "axiom_12_score": null,
+    "reward_verified_usd": 0
+  }
+}

@@ -54,6 +54,29 @@ jobs:
           python crypto/bounty_hunter.py scan --db artifacts/bounties.sqlite3 --output artifacts/latest-bounties.json --limit 1000
           python crypto/bounty_hunter.py report --db artifacts/bounties.sqlite3 --output artifacts/earnings-report.json
           python crypto/bounty_triage.py --input artifacts/latest-bounties.json --output-dir artifacts/
+      - name: Restore opportunity working memory
+        uses: actions/cache/restore@v4
+        with:
+          path: memory/opportunity-memory.sqlite3
+          key: opportunity-memory-${{ github.run_id }}
+          restore-keys: opportunity-memory-
+      - name: RHNS opportunity decisions (read-only; proposes actions, never acts)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -m unittest discover -s tests -p 'test_opportunity_engine.py' -v
+          mkdir -p memory
+          python crypto/opportunity_engine.py \
+            --input artifacts/latest-bounties.json \
+            --output-dir artifacts/ \
+            --memory memory/opportunity-memory.sqlite3 \
+            --budget 150 --max-enrich 40
+      - name: Save opportunity working memory
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: memory/opportunity-memory.sqlite3
+          key: opportunity-memory-${{ github.run_id }}
       - name: ZEUS AutoHunt (passive evidence-bound research queue)
         run: |
           python -m unittest discover -s tests -p 'test_autohunt.py' -v
@@ -86,6 +109,10 @@ jobs:
               f.write(f"## Public bounty discovery\n\nFound {result['discovered']} listed opportunities.\n\n")
               f.write(f"Source errors: {len(result['source_errors'])}.\n\n")
               f.write("No bounty tasks performed, no submissions sent, and no payouts credited.\n")
+              opp = 'artifacts/OPPORTUNITIES.md'
+              if os.path.isfile(opp):
+                  with open(opp, encoding='utf-8') as src:
+                      f.write("\n" + src.read() + "\n")
               mapper = 'artifacts/evidence-map.json'
               if os.path.isfile(mapper):
                   with open(mapper, encoding='utf-8') as src:

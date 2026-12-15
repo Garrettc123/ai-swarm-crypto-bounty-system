@@ -2,7 +2,7 @@
 """Read-only bounty discovery. Never executes exploits, submits, or credits earnings."""
 import argparse
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -76,11 +76,41 @@ def github_rows(data):
         if m is None and (re.search(r"\bbounty\b",title,re.I) or has_bounty_label):
             m=re.search(r"\b(?:bounty|reward|payout)\s*(?::|=|of|up to)?\s*\$\s*([\d,]+(?:\.\d{1,2})?)([kKmM]?)",
                         body[:1500],re.I)
+        assignees=p.get("assignees")
         rows.append({"id":"github:"+url.split("github.com/",1)[1],
             "platform":"github","title":str(p.get("title") or "")[:300],"url":url,
             "reward_max_usd":amount(m.group(1)+m.group(2)) if m else None,
             "status":"listed_not_validated","eligibility":"check_issue_rules",
-            "kyc_required":None})
+            "kyc_required":None,
+            # Signals consumed by crypto/opportunity_engine.py (perception stage 1).
+            "signals":{"labels":[str(x.get("name",""))[:60] for x in labels if isinstance(x,dict)][:20],
+                "comments":p.get("comments") if isinstance(p.get("comments"),int) else None,
+                "assignees":len(assignees) if isinstance(assignees,list) else None,
+                "author_association":str(p.get("author_association") or "")[:20] or None,
+                "created_at":p.get("created_at") if isinstance(p.get("created_at"),str) else None,
+                "updated_at":p.get("updated_at") if isinstance(p.get("updated_at"),str) else None,
+                "body_excerpt":body[:1500]}})
+    return rows
+
+def github_queries(today=None):
+    """Sharpened discovery: real payout rails, recent, unassigned, few comments."""
+    today=today or datetime.now(timezone.utc).date()
+    d7=(today-timedelta(days=7)).isoformat()
+    d21=(today-timedelta(days=21)).isoformat()
+    return [
+        'is:issue is:open label:"\U0001F48E Bounty" no:assignee comments:<6 created:>='+d21,
+        "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
+        'is:issue is:open "bounty" "$" in:title no:assignee comments:<6 created:>='+d21,
+        "is:issue is:open bounty crypto created:>="+d7,
+    ]
+
+def merge_github(pages):
+    """Merge several search responses, de-duplicating by issue URL."""
+    rows,seen=[],set()
+    for data in pages:
+        for r in github_rows(data):
+            if r["id"] not in seen:
+                seen.add(r["id"]); rows.append(r)
     return rows
 
 def database(path):
@@ -119,24 +149,32 @@ class CryptoBountyHunter:
         headers={"User-Agent":"Garcar-Bounty-Discovery/1.0"}
         try:
             async with aiohttp.ClientSession(timeout=timeout,headers=headers,raise_for_status=True) as session:
-                sources={
-                    "immunefi":(IMMUNEFI,immunefi_rows),
-                    "github":(GITHUB+"?"+urlencode({"q":"is:issue is:open bounty crypto","per_page":100,"sort":"updated"}),github_rows)
-                }
-                for source,(url,parser) in sources.items():
+                async def fetch(url,headers2):
+                    async with session.get(url,headers=headers2,allow_redirects=False) as response:
+                        response.raise_for_status()
+                        chunks=[]
+                        bytes_read=0
+                        async for chunk in response.content.iter_chunked(65536):
+                            bytes_read+=len(chunk)
+                            if bytes_read>16*1024*1024: raise ValueError("Source too large")
+                            chunks.append(chunk)
+                        return json.loads(b"".join(chunks))
+                token=os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+                gh_headers={"Authorization":"Bearer "+token} if token else {}
+                for source in ("immunefi","github"):
                     try:
-                        headers2={}
-                        if source=="github" and (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")):
-                            headers2["Authorization"]="Bearer "+(os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN"))
-                        async with session.get(url,headers=headers2,allow_redirects=False) as response:
-                            response.raise_for_status()
-                            chunks=[]
-                            bytes_read=0
-                            async for chunk in response.content.iter_chunked(65536):
-                                bytes_read+=len(chunk)
-                                if bytes_read>16*1024*1024: raise ValueError("Source too large")
-                                chunks.append(chunk)
-                            rows=parser(json.loads(b"".join(chunks)))
+                        if source=="immunefi":
+                            rows=immunefi_rows(await fetch(IMMUNEFI,{}))
+                        else:
+                            pages,query_errors=[],[]
+                            for q in github_queries():
+                                url=GITHUB+"?"+urlencode({"q":q,"per_page":100,"sort":"created","order":"desc"})
+                                try: pages.append(await fetch(url,gh_headers))
+                                except (aiohttp.ClientError,ValueError,TimeoutError,json.JSONDecodeError) as e:
+                                    query_errors.append(type(e).__name__)
+                                    LOG.warning("github query failed (%s): %s",type(e).__name__,q)
+                            if not pages: raise ValueError("all GitHub queries failed: "+",".join(query_errors))
+                            rows=merge_github(pages)
                         save(con,source,rows)
                         found.extend(rows)
                         LOG.info("%s: %d programs/issues",source,len(rows))

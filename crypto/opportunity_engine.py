@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""RHNS opportunity engine: decide which public bounty listings are worth a human's time.
+
+Recursive, Hierarchical, Neuro-Symbolic (see ai-business-platform docs/architecture/
+neuro-symbolic-reasoning-systems.md), mapped onto bounty triage:
+
+* Perception (multimodal): each listing is observed through independent modalities:
+  text, labels, activity (comments/claims), linked pull requests, repository health
+  and payment rail. Each modality yields typed signals plus "observed / missing".
+* Hierarchical progression: modalities are gathered in stages, cheapest first.
+  Symbolic hard rules can end a listing's progression at any stage, so API budget
+  is only spent on listings that survived the cheaper stages.
+* Neuro-symbolic decision: symbolic rules veto (non-cash reward, existing PR,
+  crowded claims, stale repo...); surviving listings get a bounded weighted score.
+  The weights are explicit constants; there is no trained model in this file.
+* Working memory: a SQLite store remembers every listing across runs (first seen,
+  last decision, claim trend), so the engine can detect fresh listings and
+  rising competition, and re-evaluate WATCH items recursively on later runs.
+* Procedural execution: every decision carries concrete next actions for a human.
+* Metacognition: confidence reflects modality coverage; low coverage downgrades
+  a PURSUE to NEEDS_HUMAN instead of guessing. A run-level self-audit reports
+  noise ratio, budget use and coverage.
+
+Safety contract: read-only. The engine never comments, claims, opens PRs, submits
+findings or moves money. Actions are proposals that a human performs personally,
+after reading the program's own rules.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import urllib.error
+import urllib.request
+
+API = "https://api.github.com"
+ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/issues/(\d+)")
+
+PURSUE_NOW, WATCH, NEEDS_HUMAN, SKIP = "PURSUE_NOW", "WATCH", "NEEDS_HUMAN", "SKIP"
+DECISION_ORDER = {PURSUE_NOW: 0, NEEDS_HUMAN: 1, WATCH: 2, SKIP: 3}
+
+# ---- Symbolic knowledge -----------------------------------------------------------
+
+NOISE_TITLE = re.compile(
+    r"(digest|weekly|daily|report\b|tracker|backlog|message board|council board|\bboard\b|"
+    r"\bwatch\b|radar|roast|trending|introductions|roadmap|\bepic\b|\brfc\b|proposal|"
+    r"research log|onboarding request|submit your|\[redeem\]|master queue|research lab|"
+    r"每日|自动更新|信息流|pulse|scout|scanner|coordination|candidate events|availability of open bounties)",
+    re.I,
+)
+NON_CASH_REWARD = re.compile(r"\b(\d+\s*)?(RTC|MRG|points?|xp|karma|nft)\b(?!\s*usd)", re.I)
+CASH_REWARD = re.compile(r"(\$\s?\d|\d\s?(usd|usdc|usdt|eur|€|£)|\bsats?\b|\bbtc\b|¥\s?\d)", re.I)
+CLAIM_COMMENT = re.compile(
+    r"(^\s*/attempt\b|/opire\s+try|^\s*/claim\b|i\s+would\s+like\s+to\s+(work|reserve|take|claim)|"
+    r"can\s+i\s+(work|take|pick)|assign\s+(this\s+|it\s+)?to\s+me|i'?m\s+working\s+on|"
+    r"i\s+will\s+work\s+on|working\s+on\s+(this|it)\b|let\s+me\s+(take|work))",
+    re.I | re.M,
+)
+SOLICITATION = re.compile(r"(payout address|send (the )?(fee|deposit)|connect (your )?wallet|seed phrase|private key)", re.I)
+RAILS = (
+    ("algora", re.compile(r"(algora|/attempt|💎\s*bounty)", re.I)),
+    ("opire", re.compile(r"opire", re.I)),
+    ("drips_wave", re.compile(r"(drips|stellar wave|\bwave\b issue)", re.I)),
+    ("expensify_upwork", re.compile(r"(upwork|expensify)", re.I)),
+    ("polar", re.compile(r"polar\.sh", re.I)),
+    ("gitcoin", re.compile(r"gitcoin", re.I)),
+    ("issuehunt", re.compile(r"issuehunt", re.I)),
+)
+MAINTAINER = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+# Sub-symbolic layer: explicit, bounded weights (sum of positive weights = 1.0).
+WEIGHTS = {
+    "reward": 0.25,       # log-scaled stated cash reward
+    "freshness": 0.20,    # newer listings have fewer competitors
+    "low_competition": 0.25,
+    "repo_health": 0.15,
+    "rail_trust": 0.10,   # known payout rail or maintainer-posted bounty
+    "scope_clarity": 0.05,
+}
+MODALITIES = ("text", "labels", "activity", "linked_prs", "repo", "rail")
+
+
+# ---- Data structures ---------------------------------------------------------------
+
+@dataclass
+class Perception:
+    modality: str
+    observed: bool
+    signals: dict = field(default_factory=dict)
+
+
+@dataclass
+class Decision:
+    id: str
+    url: str
+    title: str
+    decision: str
+    score: float
+    confidence: float
+    reasons: list
+    actions: list
+    stage_reached: int
+    modalities: dict
+    reward_usd: float | None
+    rail: str | None
+    first_seen: str | None = None
+    fresh: bool = False
+
+    def as_dict(self):
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+
+# ---- Effector: GitHub reader (read-only, budgeted) ----------------------------------
+
+class GitHubReader:
+    """Minimal read-only GitHub REST client with a hard request budget."""
+
+    def __init__(self, token: str | None, budget: int = 150, timeout: float = 12.0):
+        self.token = token
+        self.budget = budget
+        self.used = 0
+        self.timeout = timeout
+        self.errors: list[str] = []
+
+    def get(self, path: str):
+        if self.used >= self.budget:
+            raise BudgetExhausted(path)
+        self.used += 1
+        req = urllib.request.Request(API + path, headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "garcar-opportunity-engine/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+            **({"Authorization": "Bearer " + self.token} if self.token else {}),
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read(4_000_001)
+                if len(raw) > 4_000_000:
+                    raise ValueError("response too large")
+                return json.loads(raw)
+        except (urllib.error.URLError, ValueError, TimeoutError) as exc:
+            self.errors.append("%s: %s" % (path, type(exc).__name__))
+            return None
+
+
+class BudgetExhausted(Exception):
+    pass
+
+
+# ---- Working memory -----------------------------------------------------------------
+
+class Memory:
+    def __init__(self, path: str | None):
+        self.con = sqlite3.connect(path or ":memory:")
+        self.con.execute(
+            "CREATE TABLE IF NOT EXISTS listing_memory (id TEXT PRIMARY KEY, first_seen TEXT, "
+            "last_seen TEXT, last_decision TEXT, last_claims INTEGER, runs INTEGER)")
+        self.con.commit()
+
+    def recall(self, id_: str):
+        row = self.con.execute(
+            "SELECT first_seen,last_decision,last_claims,runs FROM listing_memory WHERE id=?",
+            (id_,)).fetchone()
+        return None if row is None else dict(zip(("first_seen", "last_decision", "last_claims", "runs"), row))
+
+    def remember(self, d: Decision, claims: int | None, at: str):
+        self.con.execute(
+            "INSERT INTO listing_memory VALUES (?,?,?,?,?,1) ON CONFLICT(id) DO UPDATE SET "
+            "last_seen=excluded.last_seen,last_decision=excluded.last_decision,"
+            "last_claims=COALESCE(excluded.last_claims,listing_memory.last_claims),runs=listing_memory.runs+1",
+            (d.id, at, at, d.decision, claims))
+        self.con.commit()
+
+    def close(self):
+        self.con.close()
+
+
+# ---- Perception modules --------------------------------------------------------------
+
+def _parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def perceive_text(row: dict) -> Perception:
+    sig = row.get("signals") or {}
+    title = str(row.get("title") or "")
+    body = str(sig.get("body_excerpt") or "")
+    text = title + "\n" + body
+    return Perception("text", True, {
+        "noise_title": bool(NOISE_TITLE.search(title)),
+        "non_cash_only": bool(NON_CASH_REWARD.search(title)) and not CASH_REWARD.search(title),
+        "cash_stated": bool(CASH_REWARD.search(text)) or row.get("reward_max_usd") is not None,
+        "solicitation": bool(SOLICITATION.search(body)),
+        "has_acceptance_criteria": bool(re.search(r"(acceptance criteria|definition of done|expected behavio|- \[ \])", body, re.I)),
+        "body_chars": len(body),
+    })
+
+
+def perceive_labels(row: dict) -> Perception:
+    labels = (row.get("signals") or {}).get("labels")
+    if not isinstance(labels, list):
+        return Perception("labels", False)
+    names = [str(x).lower() for x in labels]
+    return Perception("labels", True, {
+        "bounty_label": any("bounty" in n for n in names),
+        "blocked": any(n in ("wontfix", "won't fix", "invalid", "duplicate", "on hold", "blocked") for n in names),
+        "maintainer_only": any("maintainer" in n or "internal" in n for n in names),
+        "names": names[:12],
+    })
+
+
+def perceive_rail(row: dict, extra_text: str = "") -> Perception:
+    sig = row.get("signals") or {}
+    text = " ".join([str(row.get("title") or ""), str(sig.get("body_excerpt") or ""),
+                     " ".join(map(str, sig.get("labels") or [])), extra_text, str(row.get("url") or "")])
+    rail = next((name for name, rx in RAILS if rx.search(text)), None)
+    posted_by_maintainer = sig.get("author_association") in MAINTAINER
+    return Perception("rail", True, {"rail": rail, "posted_by_maintainer": posted_by_maintainer})
+
+
+def perceive_activity(row: dict, comments: list | None, now: datetime) -> Perception:
+    sig = row.get("signals") or {}
+    if comments is None:
+        count = sig.get("comments")
+        return Perception("activity", False, {"comment_count": count if isinstance(count, int) else None})
+    claims, maintainer_replies, last_claim = 0, 0, None
+    for c in comments:
+        body = str((c or {}).get("body") or "")
+        if CLAIM_COMMENT.search(body):
+            claims += 1
+            last_claim = (c or {}).get("created_at") or last_claim
+        if (c or {}).get("author_association") in MAINTAINER:
+            maintainer_replies += 1
+    assignees = sig.get("assignees")
+    return Perception("activity", True, {
+        "comment_count": len(comments),
+        "claims": claims,
+        "maintainer_replies": maintainer_replies,
+        "assigned": bool(assignees) if isinstance(assignees, int) else None,
+        "last_claim_at": last_claim,
+    })
+
+
+def perceive_linked_prs(timeline: list | None) -> Perception:
+    if timeline is None:
+        return Perception("linked_prs", False)
+    open_prs, merged_or_closed = set(), set()
+    for ev in timeline:
+        if not isinstance(ev, dict) or ev.get("event") != "cross-referenced":
+            continue
+        issue = ((ev.get("source") or {}).get("issue") or {})
+        if "pull_request" not in issue:
+            continue
+        key = issue.get("html_url") or issue.get("number")
+        (open_prs if issue.get("state") == "open" else merged_or_closed).add(key)
+    return Perception("linked_prs", True, {"open_prs": len(open_prs), "closed_prs": len(merged_or_closed)})
+
+
+def perceive_repo(repo: dict | None, now: datetime) -> Perception:
+    if not isinstance(repo, dict):
+        return Perception("repo", False)
+    pushed = _parse_time(repo.get("pushed_at"))
+    return Perception("repo", True, {
+        "archived": bool(repo.get("archived")),
+        "stars": int(repo.get("stargazers_count") or 0),
+        "days_since_push": (now - pushed).days if pushed else None,
+        "fork": bool(repo.get("fork")),
+    })
+
+
+# ---- Neuro-symbolic decision ---------------------------------------------------------
+
+def _score(p: dict, row: dict, now: datetime) -> tuple[float, dict]:
+    reward = row.get("reward_max_usd")
+    parts = {}
+    parts["reward"] = min(1.0, math.log10(reward + 1) / 4.0) if isinstance(reward, (int, float)) and reward > 0 else 0.0
+    created = _parse_time((row.get("signals") or {}).get("created_at"))
+    age_days = (now - created).days if created else None
+    parts["freshness"] = 0.3 if age_days is None else max(0.0, 1.0 - age_days / 30.0)
+    act = p["activity"].signals
+    claims = act.get("claims")
+    if claims is None:
+        cc = act.get("comment_count")
+        parts["low_competition"] = 0.4 if cc is None else max(0.0, 1.0 - cc / 8.0)
+    else:
+        parts["low_competition"] = max(0.0, 1.0 - claims / 4.0)
+    repo = p["repo"].signals
+    if p["repo"].observed:
+        dsp = repo.get("days_since_push")
+        recency = 0.0 if dsp is None else max(0.0, 1.0 - dsp / 60.0)
+        popularity = min(1.0, math.log10(repo.get("stars", 0) + 1) / 3.0)
+        parts["repo_health"] = 0.6 * recency + 0.4 * popularity
+    else:
+        parts["repo_health"] = 0.3
+    rail = p["rail"].signals
+    parts["rail_trust"] = 1.0 if rail.get("rail") or rail.get("posted_by_maintainer") else 0.2
+    parts["scope_clarity"] = 1.0 if p["text"].signals.get("has_acceptance_criteria") else 0.3
+    total = sum(WEIGHTS[k] * v for k, v in parts.items())
+    return round(total, 3), {k: round(v, 3) for k, v in parts.items()}
+
+
+def symbolic_vetoes(p: dict, row: dict, own_owners: set) -> list:
+    t, lab, act, prs, repo = (p[m].signals for m in ("text", "labels", "activity", "linked_prs", "repo"))
+    owner = (ISSUE_URL.match(row.get("url") or "") or [None, ""])[1]
+    vetoes = []
+    if owner and owner.lower() in own_owners:
+        vetoes.append("own_repository")
+    if t.get("noise_title"):
+        vetoes.append("not_a_bounty_task(noise_title)")
+    if t.get("non_cash_only"):
+        vetoes.append("non_cash_reward")
+    if t.get("solicitation"):
+        vetoes.append("solicits_wallet_or_fees")
+    if not t.get("cash_stated") and not lab.get("bounty_label"):
+        vetoes.append("no_stated_cash_reward")
+    if lab.get("blocked"):
+        vetoes.append("blocked_label")
+    if prs.get("open_prs", 0) >= 1:
+        vetoes.append("open_pr_exists(%d)" % prs["open_prs"])
+    if (act.get("claims") or 0) >= 4:
+        vetoes.append("crowded(%d_claims)" % act["claims"])
+    if act.get("assigned"):
+        vetoes.append("already_assigned")
+    if repo.get("archived"):
+        vetoes.append("archived_repository")
+    if repo.get("days_since_push") is not None and repo["days_since_push"] > 120:
+        vetoes.append("dormant_repository(%dd)" % repo["days_since_push"])
+    reward = row.get("reward_max_usd")
+    if isinstance(reward, (int, float)) and reward >= 5000 and p["repo"].observed and repo.get("stars", 0) < 50:
+        vetoes.append("implausible_reward_for_repo_size")
+    return vetoes
+
+
+def plan_actions(decision: str, row: dict, p: dict) -> list:
+    url = row.get("url")
+    rail = p["rail"].signals.get("rail")
+    if decision == SKIP:
+        return []
+    actions = ["Read the issue, CONTRIBUTING and any bounty/AI-use rules at %s before doing anything" % url]
+    claim = {
+        "algora": "If rules allow, comment `/attempt #<issue>` yourself, then open a PR that references the issue",
+        "opire": "If rules allow, comment `/opire try` yourself; payment releases on merge",
+        "drips_wave": "Apply for the issue in the Drips Wave app and wait for maintainer assignment before coding",
+        "expensify_upwork": "Submit a proposal in the issue using Expensify's template; payment is via Upwork",
+    }.get(rail, "Ask the maintainer to confirm the bounty is still open and that you may take it")
+    actions.append(claim)
+    if decision == PURSUE_NOW:
+        actions.append("Reproduce the problem locally, write the fix with tests, and open the PR from your own account")
+    elif decision == NEEDS_HUMAN:
+        missing = [m for m in MODALITIES if not p[m].observed]
+        actions.append("Verify manually what the engine could not observe: " + ", ".join(missing))
+    else:
+        actions.append("Re-check on the next scan; the engine will re-evaluate this listing automatically")
+    return actions
+
+
+def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memory_rec: dict | None) -> Decision:
+    vetoes = symbolic_vetoes(p, row, own_owners)
+    score, parts = _score(p, row, now)
+    coverage = sum(p[m].observed for m in MODALITIES) / len(MODALITIES)
+    confidence = round(0.5 * coverage + 0.5 * (1.0 if vetoes else min(1.0, abs(score - 0.55) * 2 + 0.3)), 3)
+    reasons = list(vetoes)
+    if vetoes:
+        decision = SKIP
+    elif score >= 0.55:
+        decision = PURSUE_NOW if coverage >= 0.8 else NEEDS_HUMAN
+        reasons.append("score %.2f >= 0.55" % score)
+    elif score >= 0.35:
+        decision = WATCH
+        reasons.append("score %.2f in watch band" % score)
+    else:
+        decision = SKIP
+        reasons.append("score %.2f below 0.35" % score)
+    if decision in (PURSUE_NOW, NEEDS_HUMAN, WATCH):
+        reasons.append("factors " + ", ".join("%s=%.2f" % kv for kv in sorted(parts.items())))
+    claims = p["activity"].signals.get("claims")
+    if memory_rec and claims is not None and memory_rec.get("last_claims") is not None and claims > memory_rec["last_claims"]:
+        reasons.append("competition rising (%d -> %d claims since last run)" % (memory_rec["last_claims"], claims))
+        if decision == PURSUE_NOW:
+            decision = NEEDS_HUMAN
+    first_seen = memory_rec["first_seen"] if memory_rec else None
+    return Decision(
+        id=row["id"], url=row["url"], title=str(row.get("title") or "")[:200], decision=decision,
+        score=score, confidence=confidence, reasons=reasons, actions=plan_actions(decision, row, p),
+        stage_reached=stage, modalities={m: {"observed": p[m].observed, **p[m].signals} for m in MODALITIES},
+        reward_usd=row.get("reward_max_usd"), rail=p["rail"].signals.get("rail"),
+        first_seen=first_seen, fresh=memory_rec is None,
+    )
+
+
+# ---- Hierarchical progression ---------------------------------------------------------
+
+def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: set, memory_rec=None) -> Decision:
+    """Stage 1: text/labels/rail (free). Stage 2: activity + linked PRs (2 calls).
+    Stage 3: repository health (1 call). A symbolic veto stops progression early."""
+    p = {m: Perception(m, False) for m in MODALITIES}
+    p["text"], p["labels"], p["rail"] = perceive_text(row), perceive_labels(row), perceive_rail(row)
+    p["activity"] = perceive_activity(row, None, now)
+    stage = 1
+    if symbolic_vetoes(p, row, own_owners) or reader is None or row.get("platform") != "github":
+        return decide(row, p, now, own_owners, stage, memory_rec)
+    m = ISSUE_URL.fullmatch(row.get("url") or "")
+    if not m:
+        return decide(row, p, now, own_owners, stage, memory_rec)
+    owner, repo, number = m.groups()
+    try:
+        comments = reader.get("/repos/%s/%s/issues/%s/comments?per_page=100" % (owner, repo, number))
+        timeline = reader.get("/repos/%s/%s/issues/%s/timeline?per_page=100" % (owner, repo, number))
+        stage = 2
+        p["activity"] = perceive_activity(row, comments if isinstance(comments, list) else None, now)
+        p["linked_prs"] = perceive_linked_prs(timeline if isinstance(timeline, list) else None)
+        extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments or [] if isinstance(comments, list))
+        p["rail"] = perceive_rail(row, extra)
+        if symbolic_vetoes(p, row, own_owners):
+            return decide(row, p, now, own_owners, stage, memory_rec)
+        p["repo"] = perceive_repo(reader.get("/repos/%s/%s" % (owner, repo)), now)
+        stage = 3
+    except BudgetExhausted:
+        pass
+    return decide(row, p, now, own_owners, stage, memory_rec)
+
+
+def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set, now: datetime | None = None,
+        max_enrich: int = 40) -> dict:
+    if not isinstance(scan, dict) or not isinstance(scan.get("top"), list):
+        raise ValueError("scan JSON must contain a top array")
+    now = now or datetime.now(timezone.utc)
+    at = now.isoformat(timespec="seconds")
+    rows = [r for r in scan["top"] if isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("url"), str)]
+    # Spend enrichment budget on the most promising listings first (stage-1 score).
+    pre = []
+    for r in rows:
+        d = evaluate(r, None, now, own_owners, memory.recall(r["id"]))
+        pre.append((d, r))
+    pre.sort(key=lambda dr: (dr[0].decision == SKIP, -dr[0].score))
+    decisions, enriched = [], 0
+    for d, r in pre:
+        if d.decision != SKIP and reader is not None and r.get("platform") == "github" and enriched < max_enrich:
+            enriched += 1
+            d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]))
+        memory.remember(d, d.modalities["activity"].get("claims"), at)
+        decisions.append(d)
+    decisions.sort(key=lambda d: (DECISION_ORDER[d.decision], -d.score))
+    counts = {k: sum(d.decision == k for d in decisions) for k in DECISION_ORDER}
+    skip_reasons = {}
+    for d in decisions:
+        if d.decision == SKIP and d.reasons:
+            key = "low_score" if d.reasons[0].startswith("score ") else d.reasons[0].split("(")[0]
+            skip_reasons[key] = skip_reasons.get(key, 0) + 1
+    actionable = [d for d in decisions if d.decision != SKIP]
+    audit = {
+        "listings_in": len(rows),
+        "enriched_with_api": enriched,
+        "api_requests_used": reader.used if reader else 0,
+        "api_errors": (reader.errors[:10] if reader else []),
+        "noise_ratio": round(counts[SKIP] / len(rows), 3) if rows else 0.0,
+        "mean_confidence_actionable": round(sum(d.confidence for d in actionable) / len(actionable), 3) if actionable else None,
+        "skip_reasons": dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])),
+        "reflection": _reflect(counts, rows, reader, enriched),
+    }
+    return {
+        "generated_at": at,
+        "source_scan_at": scan.get("scanned_at"),
+        "architecture": "RHNS: multimodal perception -> hierarchical gates -> neuro-symbolic decision -> actions -> self-audit",
+        "decision_counts": counts,
+        "fresh_actionable": [d.id for d in actionable if d.fresh],
+        "decisions": [d.as_dict() for d in decisions],
+        "self_audit": audit,
+        "safety": "Read-only. No comments, claims, PRs, submissions or payments were made. A human acts on each proposal.",
+        "verified_earnings_usd": 0.0,
+    }
+
+
+def _reflect(counts, rows, reader, enriched):
+    notes = []
+    if not rows:
+        notes.append("No listings in; check discovery sources before trusting an empty result.")
+    if reader is None:
+        notes.append("No API reader: decisions used text/labels only, so PURSUE_NOW was capped to NEEDS_HUMAN.")
+    elif reader.errors:
+        notes.append("%d API errors: some modalities missing; affected listings were downgraded." % len(reader.errors))
+    if rows and counts[SKIP] / len(rows) > 0.9:
+        notes.append("Over 90% of listings were noise: discovery queries should be narrowed further.")
+    if counts[PURSUE_NOW] == 0:
+        notes.append("Nothing cleared every gate this run; that is the expected common case in a saturated market.")
+    if reader is not None and reader.used >= reader.budget:
+        notes.append("API budget exhausted after %d enrichments; raise --budget to see more." % enriched)
+    return notes
+
+
+# ---- Reporting ------------------------------------------------------------------------
+
+def _cell(v):
+    return str(v or "").replace("|", "\\|").replace("\n", " ").replace("[", "\\[").replace("]", "\\]")[:120]
+
+
+def markdown(result: dict) -> str:
+    c = result["decision_counts"]
+    lines = ["# Opportunity decisions (RHNS engine)", "",
+             "Pursue now **%d** · Needs human **%d** · Watch **%d** · Skip **%d**" % (
+                 c[PURSUE_NOW], c[NEEDS_HUMAN], c[WATCH], c[SKIP]), "",
+             "_" + result["safety"] + "_", ""]
+    for heading, key in (("Pursue now", PURSUE_NOW), ("Needs human check", NEEDS_HUMAN), ("Watch", WATCH)):
+        rows = [d for d in result["decisions"] if d["decision"] == key]
+        if not rows:
+            continue
+        lines += ["## " + heading, ""]
+        for d in rows:
+            reward = "?" if d["reward_usd"] is None else "${:,.0f}".format(d["reward_usd"])
+            lines.append("### [%s](%s)" % (_cell(d["title"]), d["url"]))
+            lines.append("Reward %s · score %.2f · confidence %.2f · rail %s%s" % (
+                reward, d["score"], d["confidence"], d["rail"] or "unknown", " · **new**" if d["fresh"] else ""))
+            lines += ["", "Why: " + "; ".join(_cell(r) for r in d["reasons"]), "", "Next actions:"]
+            lines += ["%d. %s" % (i, a) for i, a in enumerate(d["actions"], 1)] + [""]
+    audit = result["self_audit"]
+    lines += ["## Self-audit", "",
+              "Listings %d · API-enriched %d · requests %d · noise ratio %.0f%%" % (
+                  audit["listings_in"], audit["enriched_with_api"], audit["api_requests_used"], audit["noise_ratio"] * 100),
+              "", "Top skip reasons: " + (", ".join("%s %d" % kv for kv in list(audit["skip_reasons"].items())[:6]) or "none"), ""]
+    lines += ["- " + n for n in audit["reflection"]]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--input", required=True, help="bounty_hunter scan JSON")
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--memory", help="SQLite working-memory path (persist between runs)")
+    ap.add_argument("--budget", type=int, default=150, help="max GitHub API requests")
+    ap.add_argument("--max-enrich", type=int, default=40)
+    ap.add_argument("--offline", action="store_true", help="text/labels only, no API calls")
+    ap.add_argument("--own-owner", action="append", default=[], help="GitHub owner(s) to exclude (your own repos)")
+    args = ap.parse_args(argv)
+    scan = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    reader = None if args.offline else GitHubReader(token, budget=args.budget)
+    owners = {o.lower() for o in args.own_owner}
+    if os.getenv("GITHUB_REPOSITORY_OWNER"):
+        owners.add(os.environ["GITHUB_REPOSITORY_OWNER"].lower())
+    memory = Memory(args.memory)
+    try:
+        result = run(scan, reader, memory, owners, max_enrich=args.max_enrich)
+    finally:
+        memory.close()
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "opportunity-decisions.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out / "OPPORTUNITIES.md").write_text(markdown(result), encoding="utf-8")
+    print(json.dumps({"decision_counts": result["decision_counts"], "self_audit": result["self_audit"]}, indent=2))
+    return result
+
+
+if __name__ == "__main__":
+    main()

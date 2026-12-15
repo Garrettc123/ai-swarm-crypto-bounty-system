@@ -58,3 +58,16 @@ class TestQueuePush(unittest.TestCase):
             self.assertEqual(request.get_method(),"POST")
             self.assertEqual(request.full_url,u.DESTINATION)
             self.assertEqual(json.loads(request.data),payload)
+
+    def test_triage_signals_never_reach_staging(self):
+        row={"id":"github:a/b/issues/1","title":"t","url":"https://github.com/a/b/issues/1",
+             "signals":{"body_excerpt":"private-ish issue text","labels":["bounty"]}}
+        with tempfile.TemporaryDirectory() as folder:
+            file=Path(folder)/"scan.json"
+            file.write_text(json.dumps({"discovered":1,"top":[row]}))
+            out=FakeOpen({"status":"ingested","accepted":1})
+            with patch.object(u,"fetch_token",return_value="token"), patch.object(u,"build_opener",return_value=out):
+                u.push(file)
+            sent=json.loads(out.requests[0][0].data)
+            self.assertNotIn("signals",sent["top"][0])
+            self.assertEqual(sent["top"][0]["id"],row["id"])

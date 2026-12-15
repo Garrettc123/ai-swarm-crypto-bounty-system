@@ -2,7 +2,7 @@
 """Read-only bounty discovery. Never executes exploits, submits, or credits earnings."""
 import argparse
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -14,6 +14,9 @@ import aiohttp
 
 IMMUNEFI="https://immunefi.com/public-api/bounties.json"
 GITHUB="https://api.github.com/search/issues"
+SEARCH_SPACING_SECONDS=7
+SEARCH_MAX_PAGES=3          # 300 results per query; beyond that the scan reports truncation
+MAX_RETRY_AFTER_SECONDS=120 # honour Retry-After in full up to this; longer waits give up on the query
 LOG=logging.getLogger("bounty_hunter")
 
 def now():
@@ -76,11 +79,59 @@ def github_rows(data):
         if m is None and (re.search(r"\bbounty\b",title,re.I) or has_bounty_label):
             m=re.search(r"\b(?:bounty|reward|payout)\s*(?::|=|of|up to)?\s*\$\s*([\d,]+(?:\.\d{1,2})?)([kKmM]?)",
                         body[:1500],re.I)
+        assignees=p.get("assignees")
         rows.append({"id":"github:"+url.split("github.com/",1)[1],
             "platform":"github","title":str(p.get("title") or "")[:300],"url":url,
             "reward_max_usd":amount(m.group(1)+m.group(2)) if m else None,
             "status":"listed_not_validated","eligibility":"check_issue_rules",
-            "kyc_required":None})
+            "kyc_required":None,
+            # Signals consumed by crypto/opportunity_engine.py (perception stage 1).
+            "signals":{"labels":[str(x.get("name",""))[:60] for x in labels if isinstance(x,dict)][:20],
+                "comments":p.get("comments") if isinstance(p.get("comments"),int) else None,
+                "assignees":len(assignees) if isinstance(assignees,list) else None,
+                "author_association":str(p.get("author_association") or "")[:20] or None,
+                "created_at":p.get("created_at") if isinstance(p.get("created_at"),str) else None,
+                "updated_at":p.get("updated_at") if isinstance(p.get("updated_at"),str) else None,
+                "body_excerpt":body[:1500]}})
+    return rows
+
+def github_queries(today=None):
+    """Sharpened discovery: real payout rails, recent, unassigned, few comments."""
+    today=today or datetime.now(timezone.utc).date()
+    d7=(today-timedelta(days=7)).isoformat()
+    d21=(today-timedelta(days=21)).isoformat()
+    return [
+        # Algora's bot comments on every bounty; its emoji label matches in search but returns no items.
+        'is:issue is:open "algora.io" in:comments no:assignee comments:<8 created:>='+d21,
+        "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
+        'is:issue is:open "bounty" in:title no:assignee comments:<6 created:>='+d21,
+        "is:issue is:open bounty crypto no:assignee comments:<6 created:>="+d7,
+    ]
+
+def retry_wait(retry_after,attempt):
+    """Seconds to wait before retrying a rate-limited search, or None to give up.
+    A numeric Retry-After is honoured in full; one longer than the job can afford ends the query."""
+    if retry_after is not None and str(retry_after).strip().isdigit():
+        wait=int(str(retry_after).strip())
+        return wait if wait<=MAX_RETRY_AFTER_SECONDS else None
+    return 30*(attempt+1)
+
+# Names for github_queries() positions, recorded per listing as discovery evidence.
+QUERY_NAMES=("algora_comments","bounty_label","bounty_title","bounty_crypto")
+
+def merge_github(pages):
+    """Merge several search responses, de-duplicating by issue URL. Each row records which
+    queries found it (signals.discovered_by), so triage knows why it was discovered."""
+    rows,by_id=[],{}
+    for data in pages:
+        q=data.get("_query") if isinstance(data,dict) else None
+        name=QUERY_NAMES[q] if isinstance(q,int) and 0<=q<len(QUERY_NAMES) else None
+        for r in github_rows(data):
+            if r["id"] not in by_id:
+                by_id[r["id"]]=r; rows.append(r)
+            if name:
+                found=by_id[r["id"]].setdefault("signals",{}).setdefault("discovered_by",[])
+                if name not in found: found.append(name)
     return rows
 
 def database(path):
@@ -115,28 +166,82 @@ class CryptoBountyHunter:
         con=database(self.db_path)
         found=[]
         failures=[]
+        partial=[]  # a source answered, but not completely: reported, never silently dropped
         timeout=aiohttp.ClientTimeout(total=45)
         headers={"User-Agent":"Garcar-Bounty-Discovery/1.0"}
         try:
             async with aiohttp.ClientSession(timeout=timeout,headers=headers,raise_for_status=True) as session:
-                sources={
-                    "immunefi":(IMMUNEFI,immunefi_rows),
-                    "github":(GITHUB+"?"+urlencode({"q":"is:issue is:open bounty crypto","per_page":100,"sort":"updated"}),github_rows)
-                }
-                for source,(url,parser) in sources.items():
+                async def fetch_search(url,headers2):
+                    """Search with backoff on secondary rate limits; if the token hides items that
+                    exist (total_count>0, no items), repeat the query anonymously."""
+                    attempt,anon_tried=0,False
+                    while True:
+                        try:
+                            page=await fetch(url,headers2)
+                        except aiohttp.ClientResponseError as e:
+                            if e.status in (403,429) and attempt<2:
+                                retry=(getattr(e,"headers",None) or {}).get("Retry-After")
+                                wait=retry_wait(retry,attempt)
+                                if wait is None: raise  # GitHub asked for a longer pause than this job can wait
+                                await asyncio.sleep(wait)
+                                attempt+=1
+                                continue
+                            raise
+                        if headers2 and not anon_tried and isinstance(page,dict) and page.get("total_count") and not page.get("items"):
+                            # Its own retry, independent of the rate-limit attempts above.
+                            LOG.info("token returned no items for %s matches; retrying anonymously",page.get("total_count"))
+                            headers2,anon_tried={},True
+                            await asyncio.sleep(SEARCH_SPACING_SECONDS)
+                            continue
+                        return page
+                async def fetch(url,headers2):
+                    async with session.get(url,headers=headers2,allow_redirects=False) as response:
+                        response.raise_for_status()
+                        chunks=[]
+                        bytes_read=0
+                        async for chunk in response.content.iter_chunked(65536):
+                            bytes_read+=len(chunk)
+                            if bytes_read>16*1024*1024: raise ValueError("Source too large")
+                            chunks.append(chunk)
+                        return json.loads(b"".join(chunks))
+                token=os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+                gh_headers={"Authorization":"Bearer "+token} if token else {}
+                for source in ("immunefi","github"):
                     try:
-                        headers2={}
-                        if source=="github" and (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")):
-                            headers2["Authorization"]="Bearer "+(os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN"))
-                        async with session.get(url,headers=headers2,allow_redirects=False) as response:
-                            response.raise_for_status()
-                            chunks=[]
-                            bytes_read=0
-                            async for chunk in response.content.iter_chunked(65536):
-                                bytes_read+=len(chunk)
-                                if bytes_read>16*1024*1024: raise ValueError("Source too large")
-                                chunks.append(chunk)
-                            rows=parser(json.loads(b"".join(chunks)))
+                        if source=="immunefi":
+                            rows=immunefi_rows(await fetch(IMMUNEFI,{}))
+                        else:
+                            pages,query_errors,calls=[],[],0
+                            for n,q in enumerate(github_queries()):
+                                fetched,total=0,None
+                                for page_no in range(1,SEARCH_MAX_PAGES+1):
+                                    if calls: await asyncio.sleep(SEARCH_SPACING_SECONDS)  # search API secondary rate limit
+                                    calls+=1
+                                    url=GITHUB+"?"+urlencode({"q":q,"per_page":100,"page":page_no,"sort":"created","order":"desc"})
+                                    try:
+                                        page=await fetch_search(url,gh_headers)
+                                    except (aiohttp.ClientError,ValueError,TimeoutError,json.JSONDecodeError) as e:
+                                        status=getattr(e,"status","")
+                                        query_errors.append("%s%s"%(type(e).__name__,status))
+                                        partial.append("github: query %d page %d failed (%s%s)"%(n+1,page_no,type(e).__name__,status))
+                                        LOG.warning("github query failed (%s %s): %s",type(e).__name__,status,q)
+                                        break
+                                    if not isinstance(page,dict): break
+                                    page["_query"]=n
+                                    pages.append(page)
+                                    items=page.get("items") or []
+                                    fetched+=len(items)
+                                    total=page.get("total_count")
+                                    LOG.info("github query %d page %d: total_count=%s items=%s incomplete=%s",n+1,page_no,
+                                             total,len(items),page.get("incomplete_results"))
+                                    if page.get("incomplete_results") is True:
+                                        partial.append("github: query %d page %d reported incomplete_results"%(n+1,page_no))
+                                    if len(items)<100 or not isinstance(total,int) or fetched>=total: break
+                                else:
+                                    if isinstance(total,int) and fetched<total:
+                                        partial.append("github: query %d truncated at %d of %d results"%(n+1,fetched,total))
+                            if not pages: raise ValueError("all GitHub queries failed: "+",".join(query_errors))
+                            rows=merge_github(pages)
                         save(con,source,rows)
                         found.extend(rows)
                         LOG.info("%s: %d programs/issues",source,len(rows))
@@ -150,7 +255,7 @@ class CryptoBountyHunter:
             con.close()
         self.active_bounties={r["id"]:r for r in found}
         if len(failures)==2: raise RuntimeError("Both live sources failed: "+"; ".join(failures))
-        return {"scanned_at":now(),"discovered":len(found),"source_errors":failures,
+        return {"scanned_at":now(),"discovered":len(found),"source_errors":failures+partial,
             "top":sorted(found,key=lambda r:r["reward_max_usd"] or 0,reverse=True)}
 
     async def evaluate_bounty_profitability(self,bounty):

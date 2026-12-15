@@ -150,6 +150,25 @@ class CryptoBountyHunter:
         headers={"User-Agent":"Garcar-Bounty-Discovery/1.0"}
         try:
             async with aiohttp.ClientSession(timeout=timeout,headers=headers,raise_for_status=True) as session:
+                async def fetch_search(url,headers2):
+                    """Search with backoff on secondary rate limits; if the token hides items that
+                    exist (total_count>0, no items), repeat the query anonymously."""
+                    for attempt in range(3):
+                        try:
+                            page=await fetch(url,headers2)
+                        except aiohttp.ClientResponseError as e:
+                            if e.status in (403,429) and attempt<2:
+                                retry=(e.headers or {}).get("Retry-After") if hasattr(e,"headers") else None
+                                await asyncio.sleep(min(90,int(retry)) if retry and str(retry).isdigit() else 30*(attempt+1))
+                                continue
+                            raise
+                        if headers2 and isinstance(page,dict) and page.get("total_count") and not page.get("items"):
+                            LOG.info("token returned no items for %s matches; retrying anonymously",page.get("total_count"))
+                            headers2={}
+                            await asyncio.sleep(SEARCH_SPACING_SECONDS)
+                            continue
+                        return page
+                    return page
                 async def fetch(url,headers2):
                     async with session.get(url,headers=headers2,allow_redirects=False) as response:
                         response.raise_for_status()
@@ -172,7 +191,7 @@ class CryptoBountyHunter:
                                 if n: await asyncio.sleep(SEARCH_SPACING_SECONDS)  # search API secondary rate limit
                                 url=GITHUB+"?"+urlencode({"q":q,"per_page":100,"sort":"created","order":"desc"})
                                 try:
-                                    page=await fetch(url,gh_headers)
+                                    page=await fetch_search(url,gh_headers)
                                     pages.append(page)
                                     LOG.info("github query %d: total_count=%s items=%s incomplete=%s",n+1,
                                              page.get("total_count") if isinstance(page,dict) else None,

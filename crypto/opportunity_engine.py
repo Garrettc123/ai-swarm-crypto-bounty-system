@@ -394,7 +394,10 @@ def plan_actions(decision: str, row: dict, p: dict) -> list:
         actions.append("Reproduce the problem locally, write the fix with tests, and open the PR from your own account")
     elif decision == NEEDS_HUMAN:
         missing = [m for m in MODALITIES if not p[m].observed]
-        actions.append("Verify manually what the engine could not observe: " + ", ".join(missing))
+        if not isinstance(row.get("reward_max_usd"), (int, float)):
+            actions.append("Confirm the cash amount and who pays it before starting")
+        if missing:
+            actions.append("Verify manually what the engine could not observe: " + ", ".join(missing))
     else:
         actions.append("Re-check on the next scan; the engine will re-evaluate this listing automatically")
     return actions
@@ -420,6 +423,9 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
         reasons.append("score %.2f below 0.35" % score)
     if decision in (PURSUE_NOW, NEEDS_HUMAN, WATCH):
         reasons.append("factors " + ", ".join("%s=%.2f" % kv for kv in sorted(parts.items())))
+    if decision == PURSUE_NOW and not isinstance(row.get("reward_max_usd"), (int, float)):
+        decision = NEEDS_HUMAN
+        reasons.append("no stated cash amount: confirm the reward before investing time")
     claims = p["activity"].signals.get("claims")
     if memory_rec and claims is not None and memory_rec.get("last_claims") is not None and claims > memory_rec["last_claims"]:
         reasons.append("competition rising (%d -> %d claims since last run)" % (memory_rec["last_claims"], claims))
@@ -598,7 +604,10 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     (out / "opportunity-decisions.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (out / "OPPORTUNITIES.md").write_text(markdown(result), encoding="utf-8")
-    print(json.dumps({"decision_counts": result["decision_counts"], "self_audit": result["self_audit"]}, indent=2))
+    top = [{"decision": d["decision"], "score": d["score"], "url": d["url"], "reward_usd": d["reward_usd"],
+            "why": d["reasons"][:3]} for d in result["decisions"] if d["decision"] != SKIP][:15]
+    print(json.dumps({"decision_counts": result["decision_counts"], "actionable": top,
+                      "self_audit": result["self_audit"]}, indent=2, ensure_ascii=False))
     return result
 
 

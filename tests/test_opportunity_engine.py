@@ -89,6 +89,13 @@ class OpportunityEngineTests(unittest.TestCase):
         self.assertTrue(any("/attempt" in a for a in d["actions"]))
         self.assertTrue(d["fresh"])
 
+    def test_unknown_reward_never_pursued(self):
+        # Modelled on SPLURT-Station "[BOUNTY] Suggestion #1369": healthy repo, no stated amount.
+        r = row(1466, "[BOUNTY] Suggestion #1369", body="Acceptance criteria", assoc="COLLABORATOR")
+        d = self.by_id(self.run_engine([r], FakeReader(routes("acme", "lib", 1466))))[r["id"]]
+        self.assertEqual(d["decision"], e.NEEDS_HUMAN, d["reasons"])
+        self.assertTrue(any("Confirm the cash amount" in a for a in d["actions"]))
+
     def test_crowded_bounty_is_skipped(self):
         # Modelled on claude-builders-bounty #3: many "/opire try" claims.
         r = row(3, "[BOUNTY $100] HOOK: block destructive bash commands", reward=100, created=260)

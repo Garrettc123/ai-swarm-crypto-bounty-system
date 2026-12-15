@@ -42,9 +42,10 @@ on **WATCH**, and one with a payout platform but no stated amount reaches **NEED
 ## Discovery
 
 `crypto/bounty_hunter.py` runs four date-bounded GitHub searches: Algora bounties (matching the words of the Algora
-bot's comment, `"steps to solve" attempt bounty in:comments`; searching for `algora.io`, which only appears in link
-targets, and for the `💎 Bounty` label both returned nothing), `label:bounty`, `"bounty"` in the title (all unassigned,
-under 6 comments, created in the last 21 days) and the original crypto query limited to the last 7 days. Queries are
+bot's comment, `"steps to solve" attempt bounty in:comments`, on issues updated in the last 30 days, because Algora
+attaches bounties to issues of any age; searching for `algora.io`, which only appears in link targets, returned
+nothing, and the `💎 Bounty` label counts matches but returns no items), `label:bounty`, `"bounty"` in the title (all
+unassigned, under 6 comments, created in the last 21 days) and the original crypto query limited to the last 7 days. Queries are
 spaced 7 seconds apart to stay under the search API's secondary rate limit. A rate-limited request waits for
 `Retry-After`, or, once the limit is spent (`X-RateLimit-Remaining: 0`), until `X-RateLimit-Reset`, at most 120
 seconds. Each query logs its match and item counts, results are de-duplicated, and the search signals (labels,

@@ -106,11 +106,13 @@ def github_queries(today=None,exclude=()):
     today=today or datetime.now(timezone.utc).date()
     d7=(today-timedelta(days=7)).isoformat()
     d21=(today-timedelta(days=21)).isoformat()
+    d30=(today-timedelta(days=30)).isoformat()
     queries=[
-        # Algora's bot posts a comment on every bounty ("## 💎 $250 bounty ... Steps to solve ... /attempt").
-        # Search matches the comment's visible words; "algora.io" (only in link targets) and the emoji label
-        # returned nothing in every 2026-12 run.
-        'is:issue is:open "steps to solve" attempt bounty in:comments no:assignee comments:<8 created:>='+d21,
+        # Algora's bot posts a comment on every bounty ("## 💎 $250 bounty ... Steps to solve ... /attempt"),
+        # matched here by its visible words ("algora.io" is only in link targets; the emoji label counts
+        # matches but returns no items). Algora attaches bounties to issues of any age, so this query asks
+        # for recent activity (updated), not a recent creation date: with created:>= 21 days it found nothing.
+        'is:issue is:open "steps to solve" attempt bounty in:comments no:assignee comments:<8 updated:>='+d30,
         "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
         'is:issue is:open "bounty" in:title no:assignee comments:<6 created:>='+d21,
         "is:issue is:open bounty crypto no:assignee comments:<6 created:>="+d7,

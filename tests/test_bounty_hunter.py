@@ -44,3 +44,67 @@ class BountyTests(unittest.TestCase):
             self.assertEqual(status["status"],"not_implemented_approval_required")
             with self.assertRaises(RuntimeError):
                 asyncio.run(hunter.process_payment(rows[0],"unverified"))
+
+class ScanLoopTests(unittest.TestCase):
+    """The GitHub search loop against a local stand-in server: no external network."""
+    def test_query_stats_exclusion_fallback_and_rate_limit_reset(self):
+        import os
+        import socket
+        from unittest import mock
+        from aiohttp import web
+        calls,state=[],{"limited":False}
+        def items(start,n):
+            return [{"html_url":"https://github.com/o/r/issues/%d"%i,"title":"Bounty: $100 task %d"%i,"body":"",
+                     "labels":[{"name":"bounty"}],"comments":0,"assignees":[]} for i in range(start,start+n)]
+        async def search(request):
+            q,page=request.query["q"],int(request.query.get("page","1"))
+            calls.append((q,page))
+            if q.startswith('is:issue is:open "steps to solve"'):
+                if " -repo:" in q: return web.json_response({"message":"Validation Failed"},status=422)
+                return web.json_response({"total_count":1,"incomplete_results":False,"items":items(1,1)})
+            if "label:bounty" in q:
+                if not state["limited"]:
+                    state["limited"]=True
+                    return web.json_response({"message":"limit"},status=403,
+                                             headers={"X-RateLimit-Remaining":"0","X-RateLimit-Reset":"0"})
+                return web.json_response({"total_count":1,"incomplete_results":False,"items":items(2,1)})
+            if '"bounty" in:title' in q:
+                return web.json_response({"total_count":350,"incomplete_results":False,"items":items(1000+page*100,100)})
+            return web.json_response({"total_count":0,"incomplete_results":False,"items":[]})
+        async def immunefi(request):
+            return web.json_response([])
+        async def scenario(db):
+            app=web.Application()
+            app.router.add_get("/search",search)
+            app.router.add_get("/immunefi",immunefi)
+            runner=web.AppRunner(app)
+            await runner.setup()
+            sock=socket.socket()
+            sock.bind(("127.0.0.1",0))
+            port=sock.getsockname()[1]
+            await web.SockSite(runner,sock).start()
+            try:
+                with mock.patch.object(b,"GITHUB","http://127.0.0.1:%d/search"%port), \
+                     mock.patch.object(b,"IMMUNEFI","http://127.0.0.1:%d/immunefi"%port), \
+                     mock.patch.object(b,"SEARCH_SPACING_SECONDS",0):
+                    hunter=b.CryptoBountyHunter(db_path=db,exclude_repos=["noise/one","noise/two"])
+                    return await hunter.scan_bounty_platforms()
+            finally:
+                await runner.cleanup()
+        env={k:v for k,v in os.environ.items() if k not in ("GITHUB_TOKEN","GH_TOKEN")}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ,env,clear=True):
+            result=asyncio.run(scenario(str(Path(folder)/"b.db")))
+        stats={s["name"]:s for s in result["query_stats"]}
+        self.assertEqual(list(stats),["algora_comments","bounty_label","bounty_title","bounty_crypto"])
+        self.assertEqual((stats["algora_comments"]["excluded_repos"],stats["algora_comments"]["fetched"]),(0,1))
+        self.assertEqual((stats["bounty_label"]["excluded_repos"],stats["bounty_label"]["fetched"]),(2,1))
+        self.assertEqual((stats["bounty_title"]["fetched"],stats["bounty_title"]["total_count"],
+                          stats["bounty_title"]["truncated"]),(300,350,True))
+        self.assertEqual(stats["bounty_crypto"]["total_count"],0)
+        self.assertIn("github: query 1 rejected its exclusions (422); ran without them",result["source_errors"])
+        self.assertIn("github: query 3 truncated at 300 of 350 results",result["source_errors"])
+        algora=[q for q,_ in calls if q.startswith('is:issue is:open "steps to solve"')]
+        self.assertEqual([" -repo:" in q for q in algora],[True,False])
+        self.assertEqual(sum("label:bounty" in q for q,_ in calls),2,"retried once after the reset")
+        self.assertEqual(result["excluded_repos"],["noise/one","noise/two"])
+        self.assertEqual(result["discovered"],302)

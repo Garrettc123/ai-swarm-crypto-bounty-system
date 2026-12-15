@@ -16,10 +16,14 @@ neuro-symbolic-reasoning-systems.md), mapped onto bounty triage:
 * Working memory: a SQLite store remembers every listing across runs (first seen,
   last decision, claim trend), so the engine can detect fresh listings and
   rising competition, and re-evaluate WATCH items recursively on later runs.
+* Offer evidence: an amount counts only when stated as this issue's reward (reward context,
+  title bracket, or a maintainer's or bounty bot's comment); a bounty label alone stays on WATCH.
 * Procedural execution: every decision carries concrete next actions for a human.
 * Metacognition: confidence reflects modality coverage; low coverage downgrades
   a PURSUE to NEEDS_HUMAN instead of guessing. A run-level self-audit reports
-  noise ratio, budget use and coverage.
+  noise ratio, budget use, coverage and each discovery query's yield.
+* Discovery feedback: repositories whose every listing was population noise are kept in
+  memory for 14 days; the scanner leaves them out of its next searches (--exclude-from).
 
 Safety contract: read-only. The engine never comments, claims, opens PRs, submits
 findings or moves money. Actions are proposals that a human performs personally,
@@ -66,7 +70,49 @@ NON_CASH_REWARD = re.compile(
     r"(\b(bounty|reward|prize|payout|earn|pays?)\b|[\[(]\s*((bounty|reward|prize|payout)\b)?)"
     r"\s*[:=~\-\u2013]?\s*(up\s+to\s+)?"
     r"\d[\d,.]*\s*(RTC|MRG|points?|xp|karma|nfts?)\b(?!\s*usd)", re.I)
-CASH_REWARD = re.compile(r"(\$\s?\d|\d\s?(usd|usdc|usdt|eur|€|£)|\bsats?\b|\bbtc\b|¥\s?\d)", re.I)
+# ---- Offer evidence: is a cash amount actually offered for this issue? ----
+# A money amount: "$300", "€50", "$1.5k", "500 USDC", "USD 200", "2,100 sats", "0.01 BTC".
+# A bare "sat" is a verb ("the bounty sat in review") and never counts.
+_AMOUNT = (r"(?:[$€£]\s?\d[\d,]*(?:\.\d+)?(?:\s?[kK]\b)?"
+           r"|\b(?:usd[ct]?|dai)\s?\d[\d,]*(?:\.\d+)?"
+           r"|\b\d[\d,]*(?:\.\d+)?\s?[kK]?\s?(?:usd[ct]?|dai|eur|gbp|sats?|btc|eth)\b)")
+_REWARD_WORD = (r"(?:\b(?:bount(?:y|ies)|rewards?|prize|payout|paid|pays?|payment|compensation|budget|tip|awarded)\b"
+                r"|💎|💰|💵)")
+# An amount counts as offered only in reward context on one line ("Bounty: $300", "💎 $250 bounty",
+# "pays 500 USDC") or in a title bracket ("[$150] Fix", "Fix parser (25 USDC)"). Prices, news figures
+# and amounts in code ("Prix : 9.70 EUR", "paid over $967,000 in rewards") are not offers.
+OFFERED_AMOUNT = re.compile(
+    r"(?P<a1>%s)[^\n.;!?]{0,25}?%s|%s[^\n.;!?$€£\d]{0,25}?(?P<a2>%s)" % (_AMOUNT, _REWARD_WORD, _REWARD_WORD, _AMOUNT),
+    re.I)
+TITLE_AMOUNT = re.compile(r"[\[(][^\]()\n]{0,20}?(?P<a>%s)[^\]()\n]{0,20}?[\])]" % _AMOUNT, re.I)
+AGGREGATE_FIGURE = re.compile(r"\s*(?:million|billion|mn\b|bn\b|m\b)", re.I)
+MAX_ISSUE_REWARD_USD = 50000  # larger figures are program totals or news, not one issue's reward
+# The listing is someone's claim or submission for a bounty, not an offer of one.
+CLAIM_LISTING = re.compile(
+    r"(^\W*claiming\b"
+    r"|\bi(?:'d| would| want to| wish to|'m| am)\s+(?:like\s+to\s+)?claim(?:ing)?\b"
+    r"|\bmy\s+(?:claim|submission|entry)\b"
+    r"|\bsubmission\s+(?:for|to)\s+(?:the\s+)?\W*[\w\s-]{0,40}?bount"
+    r"|\[\s*(?:bounty\s+)?(?:claim|submission)\s*\]"
+    r"|^\W*(?:bounty\s+)?(?:claim|submission)\s*[:\-])",
+    re.I | re.M)
+# An automated news or RSS item that mentions bounties ("The post ... appeared first on SecurityWeek").
+FEED_MARKER = re.compile(r"(appeared first on|originally (?:published|posted|appeared) (?:on|at|in)\b|\bvia rss\b)", re.I)
+# "bounty" as a code identifier in the title: a bug report about bounty software, not an offer.
+BOUNTY_AS_CODE = re.compile(r"(\w_bount|bount(?:y|ies)_\w|bount(?:y|ies)\.\w|/bount(?:y|ies)\b|bount(?:y|ies)\(|"
+                            r"`[^`\n]*bount[^`\n]*`)", re.I)
+# A public tracker for a security report already filed privately: the reward is the reporter's.
+REPORT_ALREADY_FILED = re.compile(
+    r"(reported\s+privately|privately\s+reported|the\s+reporter\s+claims"
+    r"|private\s+(?:security\s+)?report\s+(?:is\s+)?(?:confirmed|ready|submitted|filed|sent))", re.I)
+# A relayed notice of a bounty on another platform ("[E] new AIBTC bounty: Audit ..."); "New $100 bounty:"
+# and "New bounty:" name no other platform and do not match.
+NOTICE_TITLE = re.compile(r"(?:^|\]\s*)new\s+(?!\$)[\w.\- ]{1,20}?\s+bount(?:y|ies)\s*[:\-\u2013]", re.I)
+# A bounty platform's own test listing: an end-to-end test repository or a pre-production run.
+TEST_FIXTURE_REPO = re.compile(r"(?:^|[-_.])e2e(?:[-_.]|$)", re.I)
+TEST_FIXTURE_TITLE = re.compile(r"([\[(]\s*pre-?prod\w*\s*[\])]|\bpre-?prod(?:uction)?\s+(?:test|run)\b)", re.I)
+# Comment authors whose amounts count as the listing's own: maintainers and bounty-platform bots.
+BOT_LOGIN = re.compile(r"\[bot\]$", re.I)
 CLAIM_COMMENT = re.compile(
     r"(^\s*/attempt\b|/opire\s+try|^\s*/claim\b|i\s+would\s+like\s+to\s+(work|reserve|take|claim)|"
     r"can\s+i\s+(work|take|pick)|assign\s+(this\s+|it\s+)?to\s+me|i'?m\s+working\s+on|"
@@ -219,7 +265,27 @@ class Memory:
         cols = {r[1] for r in self.con.execute("PRAGMA table_info(listing_memory)")}
         if "row_json" not in cols:
             self.con.execute("ALTER TABLE listing_memory ADD COLUMN row_json TEXT")
+        # Discovery feedback: repositories whose every listing was population noise. The scanner
+        # leaves them out of its next searches, so truncated result pages reach new repositories.
+        self.con.execute(
+            "CREATE TABLE IF NOT EXISTS discovery_exclusions (repo TEXT PRIMARY KEY, listings INTEGER, "
+            "reason TEXT, until TEXT)")
         self.con.commit()
+
+    def exclude_repos(self, entries: dict, now: datetime, days: int = 14):
+        """entries: repo -> (listings, reason). Each exclusion lapses after `days`, so a repository
+        that changes gets looked at again."""
+        until = (now + timedelta(days=days)).isoformat(timespec="seconds")
+        for repo, (listings, reason) in entries.items():
+            self.con.execute(
+                "INSERT INTO discovery_exclusions (repo,listings,reason,until) VALUES (?,?,?,?) "
+                "ON CONFLICT(repo) DO UPDATE SET listings=excluded.listings,reason=excluded.reason,until=excluded.until",
+                (repo, listings, reason, until))
+
+    def excluded_repos(self, now: datetime, limit: int = 12) -> list:
+        return [r[0] for r in self.con.execute(
+            "SELECT repo FROM discovery_exclusions WHERE until > ? ORDER BY listings DESC, repo LIMIT ?",
+            (now.isoformat(timespec="seconds"), limit))]
 
     def pending(self, exclude: set, now: datetime, max_age_days: int = 45, limit: int = 15) -> list:
         """Listings still worth a look (WATCH / NEEDS_HUMAN / PURSUE_NOW) that discovery no longer
@@ -276,13 +342,50 @@ def _parse_time(value):
         return None
 
 
+def _usd(amount: str):
+    """USD value of an offered amount, or None for crypto units (evidence of cash, no fixed price)."""
+    t = amount.lower().replace(" ", "")
+    if re.search(r"(sats?|btc|eth)$", t):
+        return None
+    m = re.search(r"(\d[\d,]*(?:\.\d+)?)(k?)", t)
+    if not m:
+        return None
+    try:
+        value = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return value * 1000 if m.group(2) == "k" else value  # EUR/GBP taken at par: a scoring scale, not a quote
+
+
+def offered_amounts(title: str, body: str, extra_text: str = "") -> list:
+    """Cash amounts stated as this issue's reward, as [{"source", "amount", "usd"}]."""
+    found = [("title", m.group("a")) for m in TITLE_AMOUNT.finditer(title)]
+    for source, text in (("title", title), ("body", body), ("comments", extra_text)):
+        for m in OFFERED_AMOUNT.finditer(text):
+            if AGGREGATE_FIGURE.match(text, m.end("a1") if m.group("a1") else m.end("a2")):
+                continue
+            found.append((source, m.group("a1") or m.group("a2")))
+    out, seen = [], set()
+    for source, amount in found:
+        usd = _usd(amount)
+        if usd is not None and not 1 <= usd <= MAX_ISSUE_REWARD_USD:
+            continue
+        key = (source, amount.strip().lower())
+        if key not in seen:
+            seen.add(key)
+            out.append({"source": source, "amount": amount.strip(), "usd": usd})
+    return out
+
+
 def perceive_text(row: dict, extra_text: str = "") -> Perception:
-    """extra_text: comment bodies read in stage 2 (e.g. a bounty bot's comment stating the amount)."""
+    """extra_text: stage-2 comments by maintainers or bounty bots (e.g. Algora's "💎 $250 bounty")."""
     sig = row.get("signals") or {}
     title = str(row.get("title") or "")
     body = str(sig.get("body_excerpt") or "")
     text = title + "\n" + body + "\n" + extra_text
-    cash_stated = bool(CASH_REWARD.search(text)) or row.get("reward_max_usd") is not None
+    offers = offered_amounts(title, body, extra_text)
+    usd = [o["usd"] for o in offers if o["usd"] is not None]
+    cash_stated = bool(offers) or isinstance(row.get("reward_max_usd"), (int, float))
     m = ISSUE_URL.fullmatch(str(row.get("url") or ""))
     own_repo = (m[1] + "/" + m[2]).lower() if m else ""
     external = {(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {own_repo}
@@ -295,7 +398,18 @@ def perceive_text(row: dict, extra_text: str = "") -> Perception:
         "non_cash_only": (bool(NON_CASH_REWARD.search(title)) and not cash_stated) or any(
             m.group(1).lower() not in CASH_TICKERS for m in TOKEN_TITLE.finditer(title)),
         "cash_stated": cash_stated,
-        "awaits_comment_evidence": "algora_comments" in (sig.get("discovered_by") or []),
+        "offers": offers[:5],
+        "offer_in_trusted_comment": any(o["source"] == "comments" for o in offers),
+        "report_already_filed": bool(REPORT_ALREADY_FILED.search(
+            body + "\n" + " ".join(map(str, sig.get("labels") or [])))),
+        "relayed_notice": bool(NOTICE_TITLE.search(title)),
+        "test_fixture": bool(TEST_FIXTURE_TITLE.search(title)) or bool(m and TEST_FIXTURE_REPO.search(m[2])),
+        "offered_usd": max(usd) if usd else None,
+        "claim_or_submission": bool(CLAIM_LISTING.search(title + "\n" + body[:300])),
+        "news_feed": bool(FEED_MARKER.search(body)),
+        "bounty_as_code": bool(BOUNTY_AS_CODE.search(title)),
+        "title_states_amount": bool(TITLE_AMOUNT.search(title)),
+        "awaits_comment_evidence": any(str(q).startswith("algora") for q in (sig.get("discovered_by") or [])),
         "solicitation": bool(SOLICITATION.search(body)),
         "has_acceptance_criteria": bool(re.search(r"(acceptance criteria|definition of done|expected behavio|- \[ \])", body, re.I)),
         "body_chars": len(body),
@@ -382,7 +496,7 @@ def perceive_repo(repo: dict | None, now: datetime) -> Perception:
 # ---- Neuro-symbolic decision ---------------------------------------------------------
 
 def _score(p: dict, row: dict, now: datetime) -> tuple[float, dict]:
-    reward = row.get("reward_max_usd")
+    reward = reward_usd(row, p)
     parts = {}
     parts["reward"] = min(1.0, math.log10(reward + 1) / 4.0) if isinstance(reward, (int, float)) and reward > 0 else 0.0
     created = _parse_time((row.get("signals") or {}).get("created_at"))
@@ -416,23 +530,48 @@ def _norm_title(title: str) -> str:
 
 
 def population_signals(rows: list) -> dict:
-    """Signals that only exist across the whole scan: bulk-posting repos and mirrored titles.
-    For a title posted in several repositories, the earliest listing is kept as the likely
+    """Signals that only exist across the whole scan: bulk-posting repos and owners, and mirrored
+    titles. For a title posted in several repositories, the earliest listing is kept as the likely
     original ("mirrored" maps title -> its id); only the later copies are vetoed."""
-    per_repo, by_title = {}, {}
+    per_repo, per_owner, by_title = {}, {}, {}
     for r in rows:
         m = ISSUE_URL.fullmatch(r.get("url") or "")
         if not m:
             continue
         repo = (m[1] + "/" + m[2]).lower()
         per_repo[repo] = per_repo.get(repo, 0) + 1
+        per_owner.setdefault(m[1].lower(), set()).add((repo, r.get("id")))
         by_title.setdefault(_norm_title(str(r.get("title") or "")), []).append((repo, r))
     mirrored = {}
     for t, entries in by_title.items():
         if len(t) > 12 and len({repo for repo, _ in entries}) > 1:
             first = min(entries, key=lambda e: (str((e[1].get("signals") or {}).get("created_at") or "9999"), e[1]["id"]))
             mirrored[t] = first[1]["id"]
-    return {"per_repo": per_repo, "mirrored": mirrored}
+    owners = {o: {"listings": len(v), "repos": len({repo for repo, _ in v})} for o, v in per_owner.items()}
+    return {"per_repo": per_repo, "per_owner": owners, "mirrored": mirrored}
+
+
+BULK_LISTINGS = 6  # listings from one repo (or one owner across repos) in a single scan
+
+
+def reward_evidence(p: dict, row: dict) -> str:
+    """How strongly the listing shows that cash is on offer: "cash" (an amount is stated),
+    "rail" (a known paying bounty platform), "label" (a bounty label only) or "none"."""
+    if p["text"].signals.get("cash_stated") or isinstance(row.get("reward_max_usd"), (int, float)):
+        return "cash"
+    if p["rail"].signals.get("rail"):
+        return "rail"
+    if p["labels"].signals.get("bounty_label"):
+        return "label"
+    return "none"
+
+
+def reward_usd(row: dict, p: dict):
+    """The listing's own structured reward, else the largest amount offered in its text."""
+    reward = row.get("reward_max_usd")
+    if isinstance(reward, (int, float)) and not isinstance(reward, bool):
+        return reward
+    return p["text"].signals.get("offered_usd")
 
 
 def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None = None) -> list:
@@ -447,8 +586,14 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
         vetoes.append("bounty_aggregator_repo")
     if population and m:
         n = population["per_repo"].get((owner + "/" + name).lower(), 0)
-        if n >= 6 and not known_rail:
+        if n >= BULK_LISTINGS and not known_rail:
             vetoes.append("bulk_listing_repo(%d)" % n)
+        # One owner spreading many listings over several repos, none stating an amount
+        # (live scan 2026-12-15: 11 "[Intern]" tasks, each in its own repository).
+        o = (population.get("per_owner") or {}).get(owner.lower()) or {}
+        if (o.get("listings", 0) >= BULK_LISTINGS and o.get("repos", 0) >= 2 and not known_rail
+                and not t.get("cash_stated")):
+            vetoes.append("bulk_listing_owner(%d)" % o["listings"])
         original = population["mirrored"].get(_norm_title(str(row.get("title") or "")))
         if original is not None and original != row.get("id"):
             vetoes.append("mirrored_listing")
@@ -457,6 +602,30 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
     # Checked before any rail-based exemption: a copied listing inherits the original's rail text.
     if t.get("mirror_of_external_issue"):
         vetoes.append("mirror_of_external_issue")
+    # The word "bounty" without an offer: someone's claim, a news item, or bounty software's own bug.
+    if t.get("claim_or_submission"):
+        vetoes.append("claim_or_submission_not_offer")
+    if t.get("news_feed"):
+        vetoes.append("news_feed_item")
+    if t.get("relayed_notice"):
+        vetoes.append("relayed_bounty_notice")
+    if t.get("report_already_filed"):
+        vetoes.append("security_report_already_filed")
+    if t.get("test_fixture"):
+        vetoes.append("platform_test_fixture")
+    # An amount only in the text of an issue opened outside the project, with no bounty label, payout
+    # platform or maintainer/bot comment behind it, is that person's statement, not the project's offer
+    # (live scan 2026-12-15: a reporter asking whether SECURITY.md's "$2,500" rewards are still paid).
+    # Found via a bounty bot's comment: judged once the comments are read, like no_stated_cash_reward.
+    assoc = (row.get("signals") or {}).get("author_association")
+    if (t.get("cash_stated") and assoc is not None and assoc not in MAINTAINER and not known_rail
+            and not lab.get("bounty_label") and not t.get("offer_in_trusted_comment")
+            and not (t.get("awaits_comment_evidence") and not act.get("comments_read"))):
+        vetoes.append("amount_stated_by_non_maintainer")
+    # Not gated on a stated amount: bounty software's own issues quote amounts ("creates a $50 bounty").
+    # A reward stated in the title's brackets ("[Bounty $200] Fix create_bounty") is still an offer.
+    if t.get("bounty_as_code") and not known_rail and not t.get("title_states_amount"):
+        vetoes.append("bounty_is_code_subject")
     if (t.get("rails_named") or 0) >= 3:
         vetoes.append("conflicting_payout_rails(%d)" % t["rails_named"])
     if t.get("noise_title"):
@@ -483,7 +652,7 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
         vetoes.append("archived_repository")
     if repo.get("days_since_push") is not None and repo["days_since_push"] > 120:
         vetoes.append("dormant_repository(%dd)" % repo["days_since_push"])
-    reward = row.get("reward_max_usd")
+    reward = reward_usd(row, p)
     if isinstance(reward, (int, float)) and reward >= 5000 and p["repo"].observed and repo.get("stars", 0) < 50:
         vetoes.append("implausible_reward_for_repo_size")
     if p["repo"].observed and repo.get("stars", 0) < 10 and not known_rail:
@@ -507,10 +676,11 @@ def plan_actions(decision: str, row: dict, p: dict) -> list:
     actions.append(claim)
     if decision == PURSUE_NOW:
         actions.append("Reproduce the problem locally, write the fix with tests, and open the PR from your own account")
-    elif decision == NEEDS_HUMAN:
+        return actions
+    if reward_usd(row, p) is None:
+        actions.append("Confirm the cash amount and who pays it before starting")
+    if decision == NEEDS_HUMAN:
         missing = [m for m in MODALITIES if not p[m].observed]
-        if not isinstance(row.get("reward_max_usd"), (int, float)):
-            actions.append("Confirm the cash amount and who pays it before starting")
         if missing:
             actions.append("Verify manually what the engine could not observe: " + ", ".join(missing))
     else:
@@ -541,7 +711,14 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
         reasons.append("score %.2f below 0.35" % score)
     if decision in (PURSUE_NOW, NEEDS_HUMAN, WATCH):
         reasons.append("factors " + ", ".join("%s=%.2f" % kv for kv in sorted(parts.items())))
-    if decision == PURSUE_NOW and not isinstance(row.get("reward_max_usd"), (int, float)):
+    # Evidence gate: a human's time is only asked for when cash is shown to be on offer, by a stated
+    # amount or a known paying platform. A bounty label alone stays on watch (live scan 2026-12-15:
+    # every label-only listing above the threshold was a contest, an internship task or not a bounty).
+    evidence = reward_evidence(p, row)
+    if decision in (PURSUE_NOW, NEEDS_HUMAN) and evidence in ("label", "none"):
+        decision = WATCH
+        reasons.append("no cash amount or payout rail stated: amount and payer unknown")
+    if decision == PURSUE_NOW and reward_usd(row, p) is None:
         decision = NEEDS_HUMAN
         reasons.append("no stated cash amount: confirm the reward before investing time")
     claims = p["activity"].signals.get("claims")
@@ -554,7 +731,7 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
         id=row["id"], url=row["url"], title=str(row.get("title") or "")[:200], decision=decision,
         score=score, confidence=confidence, reasons=reasons, actions=plan_actions(decision, row, p),
         stage_reached=stage, modalities={m: {"observed": p[m].observed, **p[m].signals} for m in MODALITIES},
-        reward_usd=row.get("reward_max_usd"), rail=p["rail"].signals.get("rail"),
+        reward_usd=reward_usd(row, p), rail=p["rail"].signals.get("rail"),
         first_seen=first_seen, fresh=memory_rec is None,
     )
 
@@ -597,7 +774,9 @@ def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: 
         if comments is not None:
             p["activity"] = perceive_activity(row, comments, now, complete)
             p["activity"].signals["comments_read"] = True
-            extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments)
+            # Only the maintainers' and bounty bots' comments can state the listing's amount or rail;
+            # anyone else's "$500 bounty" is a request or a claim, not an offer.
+            extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments if _trusted_comment(c))
             p["rail"] = perceive_rail(row, extra)
             p["text"] = perceive_text(row, extra)
         if symbolic_vetoes(p, row, own_owners, population):
@@ -615,6 +794,14 @@ def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: 
 
 
 STAGE2_CALLS = 3  # issue refresh + first page of comments + first page of timeline
+
+
+def _trusted_comment(c) -> bool:
+    if not isinstance(c, dict):
+        return False
+    user = c.get("user") if isinstance(c.get("user"), dict) else {}
+    return (c.get("author_association") in MAINTAINER or user.get("type") == "Bot"
+            or bool(BOT_LOGIN.search(str(user.get("login") or ""))))
 
 
 def refresh_row(row: dict, issue: dict) -> dict:
@@ -684,6 +871,8 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
                 d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]), population)
         memory.remember(d, d.modalities["activity"].get("claims"), at, r)
         decisions.append(d)
+    noise = noise_repositories(decisions, {r["id"] for r in rows} - {r["id"] for r in rechecks})
+    memory.exclude_repos(noise, now)
     if commit:
         memory.commit()
     decisions.sort(key=lambda d: (DECISION_ORDER[d.decision], -d.score))
@@ -705,9 +894,14 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         "noise_ratio": round(counts[SKIP] / len(rows), 3) if rows else 0.0,
         "mean_confidence_actionable": round(sum(d.confidence for d in actionable) / len(actionable), 3) if actionable else None,
         "skip_reasons": dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])),
+        "discovery": discovery_yield(rows, decisions, scan.get("query_stats")),
+        "excluded_from_discovery": [r for r in (scan.get("excluded_repos") if isinstance(scan.get("excluded_repos"), list)
+                                                else []) if isinstance(r, str)][:20],
         "reflection": _reflect(counts, rows, reader, enriched) + (
             ["Enrichment deadline reached; remaining listings were decided from stage 1 only."] if deadline_hit else []),
     }
+    audit["reflection"] += ["Discovery query %s returned no results: check its syntax or retire it." % q
+                            for q, s in audit["discovery"].items() if s.get("total_count") == 0]
     return {
         "generated_at": at,
         "source_scan_at": scan.get("scanned_at"),
@@ -716,9 +910,54 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         "fresh_actionable": [d.id for d in actionable if d.fresh],
         "decisions": [d.as_dict() for d in decisions],
         "self_audit": audit,
+        "discovery_feedback": {"exclude_repos": sorted(noise, key=lambda k: (-noise[k][0], k)),
+                               "applies_for_days": 14},
         "safety": "Read-only. No comments, claims, PRs, submissions or payments were made. A human acts on each proposal.",
         "verified_earnings_usd": 0.0,
     }
+
+
+# Vetoes that describe the repository rather than one listing.
+POPULATION_VETOES = ("bulk_listing_repo", "bulk_listing_owner", "bounty_aggregator_repo", "bot_trap_repository",
+                     "mirror_of_external_issue", "mirrored_listing")
+NOISE_REPO_MIN = 8  # listings in one scan before a repository can be excluded from discovery
+
+
+def noise_repositories(decisions: list, discovered_ids: set) -> dict:
+    """Repositories whose every discovered listing this run was vetoed as population noise
+    (bulk posting, aggregator, mirror, trap): repo -> (listings, main reason)."""
+    per = {}
+    for d in decisions:
+        if d.id not in discovered_ids:
+            continue
+        m = ISSUE_URL.fullmatch(d.url or "")
+        if not m:
+            continue
+        entry = per.setdefault(m[1] + "/" + m[2], [0, True, {}])
+        entry[0] += 1
+        kinds = [r.split("(")[0] for r in d.reasons if r.split("(")[0] in POPULATION_VETOES]
+        if d.decision != SKIP or not kinds:
+            entry[1] = False
+        for k in kinds[:1]:
+            entry[2][k] = entry[2].get(k, 0) + 1
+    return {repo: (n, max(reasons, key=reasons.get)) for repo, (n, all_noise, reasons) in per.items()
+            if all_noise and n >= NOISE_REPO_MIN and reasons}
+
+
+def discovery_yield(rows: list, decisions: list, query_stats) -> dict:
+    """Per discovery query: what it returned (from the scan) and what survived the decision."""
+    by_id = {d.id: d.decision for d in decisions}
+    out = {}
+    for r in rows:
+        for q in (r.get("signals") or {}).get("discovered_by") or []:
+            s = out.setdefault(str(q), {"listings": 0, "kept": 0})
+            s["listings"] += 1
+            s["kept"] += by_id.get(r["id"]) not in (None, SKIP)
+    for q in query_stats if isinstance(query_stats, list) else []:
+        if isinstance(q, dict) and isinstance(q.get("name"), str):
+            s = out.setdefault(q["name"], {"listings": 0, "kept": 0})
+            s.update({k: q[k] for k in ("total_count", "fetched", "truncated", "excluded_repos") if k in q})
+    return out
 
 
 def _reflect(counts, rows, reader, enriched):
@@ -778,7 +1017,30 @@ def markdown(result: dict) -> str:
                   audit["listings_in"], audit["enriched_with_api"], audit["api_requests_used"], audit["noise_ratio"] * 100),
               "", "Top skip reasons: " + (", ".join("%s %d" % kv for kv in list(audit["skip_reasons"].items())[:6]) or "none"), ""]
     lines += ["- " + n for n in audit["reflection"]]
+    lines += _discovery_lines(audit.get("discovery") or {}, audit.get("excluded_from_discovery") or [],
+                              (result.get("discovery_feedback") or {}).get("exclude_repos") or [])
     return "\n".join(lines) + "\n"
+
+
+def _discovery_lines(discovery: dict, excluded: list, next_excluded: list) -> list:
+    """Per-query yield, so a query that only feeds noise (or nothing) is visible in the report."""
+    if not discovery and not excluded and not next_excluded:
+        return []
+    lines = ["", "### Discovery", ""]
+    for name, s in sorted(discovery.items()):
+        parts = ["kept %d of %d listings" % (s.get("kept", 0), s.get("listings", 0))]
+        if s.get("total_count") is not None:
+            parts.append("%s matches, %s fetched%s" % (s["total_count"], s.get("fetched", "?"),
+                                                       " (truncated)" if s.get("truncated") else ""))
+        if s.get("excluded_repos"):
+            parts.append("%d noise repositories left out" % s["excluded_repos"])
+        lines.append("- %s: %s" % (_cell(name), " · ".join(parts)))
+    if excluded:
+        lines += ["", "Left out of this scan: " + ", ".join(_cell(r) for r in excluded)]
+    if next_excluded:
+        lines += ["", "Recorded as noise for the next scans (every listing vetoed): " +
+                  ", ".join(_cell(r) for r in next_excluded[:12])]
+    return lines
 
 
 def main(argv=None):

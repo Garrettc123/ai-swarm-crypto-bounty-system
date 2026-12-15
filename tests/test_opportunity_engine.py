@@ -68,6 +68,9 @@ def routes(owner, repo, n, comments=(), timeline=(), repo_payload=None, issue=No
             base: repo_payload if repo_payload is not None else healthy_repo()}
 
 
+ALGORA_BOT = {"login": "algora-pbc[bot]", "type": "Bot"}  # bounty bots post the offer as a comment
+
+
 def claim(i):
     return {"body": "/opire try", "author_association": "NONE", "created_at": iso(1)}
 
@@ -101,7 +104,9 @@ class OpportunityEngineTests(unittest.TestCase):
         # Modelled on SPLURT-Station "[BOUNTY] Suggestion #1369": healthy repo, no stated amount.
         r = row(1466, "[BOUNTY] Suggestion #1369", body="Acceptance criteria", assoc="COLLABORATOR")
         d = self.by_id(self.run_engine([r], FakeReader(routes("acme", "lib", 1466))))[r["id"]]
-        self.assertEqual(d["decision"], e.NEEDS_HUMAN, d["reasons"])
+        # A bounty label with no amount and no payout rail is not yet an offer: watched, not escalated.
+        self.assertEqual(d["decision"], e.WATCH, d["reasons"])
+        self.assertTrue(any("no cash amount or payout rail stated" in x for x in d["reasons"]), d["reasons"])
         self.assertTrue(any("Confirm the cash amount" in a for a in d["actions"]))
 
     def test_crowded_bounty_is_skipped(self):
@@ -315,7 +320,7 @@ class CodeRabbitReviewTests(unittest.TestCase):
 
     def test_task_word_with_cash_only_in_comment_reaches_stage_two(self):
         r = row(85, "Fix NFT metadata parser", labels=("bounty",))
-        bot = {"body": "💎 $300 bounty via algora.io", "author_association": "NONE"}
+        bot = {"body": "💎 $300 bounty via algora.io", "author_association": "NONE", "user": ALGORA_BOT}
         d = self.run_engine([r], FakeReader(routes("acme", "lib", 85, comments=[bot])))["decisions"][0]
         self.assertNotIn("non_cash_reward", d["reasons"])
         self.assertGreaterEqual(d["stage_reached"], 2)
@@ -332,7 +337,7 @@ class CodeRabbitReviewTests(unittest.TestCase):
         r = row(90, "Bounty: Fix 5 NFT metadata errors", labels=("bounty",))
         pre = self.run_engine([r], None)["decisions"][0]
         self.assertNotIn("non_cash_reward", pre["reasons"])
-        bot = {"body": "💎 $300 bounty via algora.io", "author_association": "NONE"}
+        bot = {"body": "💎 $300 bounty via algora.io", "author_association": "NONE", "user": ALGORA_BOT}
         d = self.run_engine([r], FakeReader(routes("acme", "lib", 90, comments=[bot])))["decisions"][0]
         self.assertNotIn("non_cash_reward", d["reasons"])
         self.assertGreaterEqual(d["stage_reached"], 2)
@@ -345,7 +350,7 @@ class CodeRabbitReviewTests(unittest.TestCase):
         pre = self.run_engine([r], None)["decisions"][0]
         self.assertEqual(pre["decision"], e.SKIP)
         self.assertTrue(pre["reasons"][0].startswith("score "), pre["reasons"])
-        reader = FakeReader(routes("acme", "lib", 86, comments=[{"body": "💎 $250 bounty algora.io", "author_association": "NONE"}]))
+        reader = FakeReader(routes("acme", "lib", 86, comments=[{"body": "💎 $250 bounty algora.io", "author_association": "NONE", "user": ALGORA_BOT}]))
         d = self.run_engine([r], reader)["decisions"][0]
         self.assertGreaterEqual(d["stage_reached"], 2)
         self.assertEqual(d["rail"], "algora")
@@ -372,7 +377,7 @@ class CodeRabbitReviewTests(unittest.TestCase):
         r["signals"]["discovered_by"] = ["algora_comments"]
         offline = self.run_engine([r], None)["decisions"][0]
         self.assertNotIn("no_stated_cash_reward", offline["reasons"])
-        bot = {"body": "## 💎 $250 bounty • algora.io\nComment /attempt #83", "author_association": "NONE"}
+        bot = {"body": "## 💎 $250 bounty • algora.io\nComment /attempt #83", "author_association": "NONE", "user": ALGORA_BOT}
         d = self.run_engine([r], FakeReader(routes("acme", "lib", 83, comments=[bot])))["decisions"][0]
         self.assertNotIn("no_stated_cash_reward", d["reasons"])
         self.assertEqual(d["rail"], "algora")
@@ -398,6 +403,13 @@ class ScannerReviewTests(unittest.TestCase):
         self.assertEqual(b.retry_wait("100", 0), 100)
         self.assertIsNone(b.retry_wait(str(b.MAX_RETRY_AFTER_SECONDS + 1), 0))
         self.assertEqual(b.retry_wait(None, 1), 60)
+
+    def test_exhausted_rate_limit_waits_until_reset(self):
+        self.assertEqual(b.retry_wait(None, 0, reset_at="1000", now_ts=990), 11)
+        self.assertEqual(b.retry_wait(None, 0, reset_at="900", now_ts=990), 1, "a reset in the past retries at once")
+        self.assertIsNone(b.retry_wait(None, 0, reset_at=str(990 + b.MAX_RETRY_AFTER_SECONDS + 5), now_ts=990))
+        self.assertEqual(b.retry_wait("5", 0, reset_at="2000", now_ts=990), 5, "Retry-After takes precedence")
+        self.assertEqual(b.retry_wait(None, 0, reset_at="soon", now_ts=990), 30)
 
     def test_all_queries_filter_assigned_and_busy_issues(self):
         qs = b.github_queries(datetime(2026, 12, 15).date())
@@ -473,7 +485,10 @@ class SharpenedDiscoveryTests(unittest.TestCase):
         qs = b.github_queries(datetime(2026, 12, 15).date())
         self.assertEqual(len(qs), 4)
         self.assertTrue(all("created:>=" in q for q in qs))
-        self.assertTrue(any('"algora.io" in:comments' in q for q in qs))
+        # Algora's bot comment reads "## 💎 $250 bounty ... Steps to solve ... /attempt": search matches
+        # those visible words; "algora.io" only appears in link targets and returned nothing.
+        self.assertTrue(qs[0].startswith('is:issue is:open "steps to solve" attempt bounty in:comments'))
+        self.assertNotIn("algora.io", " ".join(qs))
         self.assertTrue(sum("no:assignee" in q for q in qs) >= 3)
 
     def test_merge_dedupes_and_carries_signals(self):
@@ -487,6 +502,225 @@ class SharpenedDiscoveryTests(unittest.TestCase):
         self.assertEqual(sig["comments"], 2)
         self.assertEqual(sig["assignees"], 0)
         self.assertEqual(len(sig["body_excerpt"]), 1500)
+
+
+class LiveScanRegressionTests(unittest.TestCase):
+    """The live scan of 2026-12-15 (main 9c6aeb6) escalated three listings to NEEDS_HUMAN and none
+    was a paid task. Each case below uses that listing's own title and text."""
+
+    def decide(self, rows, reader=None):
+        return {d["id"]: d for d in e.run({"top": rows}, reader, e.Memory(None), set(), now=NOW)["decisions"]}
+
+    def test_rss_news_item_is_not_an_offer(self):
+        # SecOpsNews/news#79641: a SecurityWeek article mirrored as an issue.
+        title = "[SecurityWeek] AI-Assisted Hunting Pushes GitHub Bug Bounty Payouts Near $1 Million"
+        body = ("The code-hosting platform has paid over $967,000 in bug bounty rewards since the beginning of the year."
+                "\n\nThe post [AI-Assisted Hunting Pushes GitHub Bug Bounty Payouts Near $1 Million]"
+                "(https://www.securityweek.com/x/) appeared first on [SecurityWeek](https://www.securityweek.com).")
+        self.assertEqual(e.offered_amounts(title, body), [], "news figures are not this issue's reward")
+        r = row(79641, title, body=body, labels=("SecurityWeek", "bounty"), assoc="NONE", owner="SecOpsNews", repo="news")
+        d = self.decide([r])[r["id"]]
+        self.assertEqual(d["decision"], e.SKIP)
+        self.assertIn("news_feed_item", d["reasons"])
+
+    def test_contest_with_bounty_label_only_is_watched_not_escalated(self):
+        # XHToken/Spark-X2.6#39: a hardware challenge labelled "reward" and "bounty", no amount, no payer.
+        r = row(39, "HER Hack-Astron #9 | Spark × SkillHub Hardware Challenge",
+                body="Choose a physical device, a user and one result they can check.\n- [ ] demo video",
+                labels=("good first issue", "reward", "bounty"), assoc="CONTRIBUTOR", owner="XHToken", repo="Spark-X2.6")
+        d = self.decide([r], FakeReader(routes("XHToken", "Spark-X2.6", 39)))[r["id"]]
+        self.assertEqual(d["decision"], e.WATCH, d["reasons"])
+        self.assertIn("no cash amount or payout rail stated: amount and payer unknown", d["reasons"])
+        self.assertIsNone(d["reward_usd"])
+
+    def test_owner_spreading_unpaid_listings_over_repos_is_bulk(self):
+        # hanzoai: 11 "[Intern]" tasks with a bounty label, one per repository, no amount anywhere.
+        rows = [row(83 + i, "[Intern] Task %d verification for service %d" % (i, i),
+                    body="**Bounty Program:** https://hanzo.ai/bounty", assoc="MEMBER", owner="hanzoai", repo="svc%d" % i)
+                for i in range(11)]
+        ds = self.decide(rows)
+        self.assertTrue(all("bulk_listing_owner(11)" in d["reasons"] for d in ds.values()))
+        paid = [row(200 + i, "[Bounty $200] Fix bug %d in service %d" % (i, i), reward=200, owner="hanzoai", repo="svc%d" % i)
+                for i in range(11)]
+        self.assertFalse(any(any(x.startswith("bulk_listing_owner") for x in d["reasons"]) for d in self.decide(paid).values()),
+                         "an owner that states amounts is judged listing by listing")
+
+    def test_claims_and_submissions_are_not_offers(self):
+        # bad-antics/lateralus-lang: 74 listings, every one "Claiming ..." or "I would like to claim ...".
+        for title, body in (("Claiming the #12 bounty", ""), ("Bounty: parser rewrite", "I would like to claim this bounty."),
+                            ("[Claim] Bounty #12: docs", ""), ("Submission for the $200 bounty: fast parser", ""),
+                            ("Fast parser", "My submission for the parser bounty")):
+            d = list(self.decide([row(70, title, body=body)]).values())[0]
+            self.assertIn("claim_or_submission_not_offer", d["reasons"], title)
+        offer = row(71, "[Bounty $150] Fix crash", body="To claim this bounty, comment /attempt #71 and open a PR.", reward=150)
+        self.assertNotIn("claim_or_submission_not_offer", self.decide([offer])[offer["id"]]["reasons"])
+
+    def test_bounty_software_issues_are_not_offers(self):
+        # eliza-research/thenetwork#3188: a bug in bounty code, quoting the code's own default amount.
+        r = row(3188, "RentAHuman twin silently replaces a non-positive create_bounty amount with the $50 default",
+                body="create_bounty MCP (ops.ts) creates a $50 bounty whenever no positive amount is supplied",
+                labels=(), assoc="CONTRIBUTOR", owner="eliza-research", repo="thenetwork")
+        self.assertIn("bounty_is_code_subject", self.decide([r])[r["id"]]["reasons"])
+        paid = row(3189, "[Bounty $200] Fix create_bounty rejecting valid amounts", reward=200, owner="x", repo="y")
+        self.assertNotIn("bounty_is_code_subject", self.decide([paid])[paid["id"]]["reasons"])
+
+    def test_words_and_figures_that_are_not_cash(self):
+        for text in ("The job sat in awaiting_settlement for an hour", "Weekly prize in sats for the best meme",
+                     "Prix : 9.70 EUR la boîte", "Researchers earned a $1 Million bounty",
+                     "The program paid $967,000 in bounties", "Bounty hunters love this"):
+            self.assertEqual(e.offered_amounts("Fix settlement", text), [], text)
+
+    def test_offered_amount_forms(self):
+        cases = {("Fix parser", "Bounty: $300"): 300, ("Fix parser", "## 💎 $250 bounty"): 250,
+                 ("[$150] Fix parser", ""): 150, ("Fix parser (25 USDC)", ""): 25,
+                 ("Fix parser", "This issue pays 500 USDC on merge"): 500, ("Fix parser", "$1.5k bounty for a fix"): 1500,
+                 ("Fix parser", "Reward: €200"): 200}
+        for (title, body), usd in cases.items():
+            offers = e.offered_amounts(title, body)
+            self.assertEqual(max(o["usd"] for o in offers), usd, (title, body, offers))
+        btc = e.offered_amounts("Fix parser", "Reward - 0.01 BTC")
+        self.assertEqual([(o["amount"], o["usd"]) for o in btc], [("0.01 BTC", None)], "crypto: cash, no fixed price")
+
+    def test_only_maintainer_or_bot_comments_count_as_offers(self):
+        r = row(95, "Crash when exporting large files", labels=("bounty",), assoc="NONE")
+        stranger = {"body": "I'd add a $500 bounty for this", "author_association": "NONE",
+                    "user": {"login": "passerby", "type": "User"}}
+        d = self.decide([r], FakeReader(routes("acme", "lib", 95, comments=[stranger])))[r["id"]]
+        self.assertIsNone(d["reward_usd"])
+        owner = {"body": "Bounty: $500 for a fix with tests", "author_association": "OWNER",
+                 "user": {"login": "acme-lead", "type": "User"}}
+        d = self.decide([r], FakeReader(routes("acme", "lib", 95, comments=[owner])))[r["id"]]
+        self.assertEqual(d["reward_usd"], 500)
+
+    def test_amount_stated_in_text_can_be_pursued(self):
+        r = row(96, "Fix crash when parsing empty config",
+                body="Bounty: $300 via Algora\nAcceptance criteria:\n- [ ] no crash", reward=None)
+        d = self.decide([r], FakeReader(routes("acme", "lib", 96)))[r["id"]]
+        self.assertEqual(d["decision"], e.PURSUE_NOW, d["reasons"])
+        self.assertEqual(d["reward_usd"], 300)
+
+    def test_tracker_for_a_privately_filed_report_is_not_an_offer(self):
+        # iceroot-network/programs#39: the reward belongs to whoever already reported privately.
+        r = row(39, "Security (Low): bounty bot run stopped on a deeply nested command comment",
+                body="Public tracking issue for the published advisory (Low), reported privately. The reporter claims "
+                     "the reward here with a `/bounty claim` comment.",
+                labels=("bounty: low", "bounty: private report confirmed"), assoc="MEMBER", owner="iceroot-network",
+                repo="programs")
+        self.assertIn("security_report_already_filed", self.decide([r])[r["id"]]["reasons"])
+        policy = row(156, "security: define a bug bounty scope and reward policy",
+                     body="A clear policy sets expectations and encourages private reporting.", owner="s", repo="core")
+        self.assertNotIn("security_report_already_filed", self.decide([policy])[policy["id"]]["reasons"])
+
+    def test_relayed_notice_of_another_platforms_bounty(self):
+        # simsue-labs/slot-watch#2: a watcher repository relaying AIBTC bounties.
+        r = row(2, "[E] new AIBTC bounty: Audit faktory-pool-v3 fixes: init checks, wallet-only gate",
+                body="open 19 · new 2 · entries 16", labels=("e-bounty",), assoc="CONTRIBUTOR", owner="simsue-labs",
+                repo="slot-watch")
+        self.assertIn("relayed_bounty_notice", self.decide([r])[r["id"]]["reasons"])
+        for title in ("New $100 bounty: fix the parser", "New bounty: fix the parser", "[Bounty] New bounty - fix parser"):
+            d = list(self.decide([row(3, title, reward=100)]).values())[0]
+            self.assertNotIn("relayed_bounty_notice", d["reasons"], title)
+
+    def test_bounty_platform_test_listings(self):
+        # githoney-io/e2e#6 and sidan-lab/vodka#43: GitHoney's own pre-production runs.
+        fixtures = [row(6, "Token bounty A (preprod): create to claim", body="Native-asset bounties preprod run",
+                        labels=("githoney-bounty",), assoc="MEMBER", owner="githoney-io", repo="e2e"),
+                    row(43, "GitHoney Preprod test: stablecoin bounty workflow", assoc="MEMBER", owner="sidan-lab",
+                        repo="vodka")]
+        for r in fixtures:
+            self.assertIn("platform_test_fixture", self.decide([r])[r["id"]]["reasons"], r["title"])
+        real = row(7, "[Bounty $200] Set up the preprod environment and fix the e2e suite", reward=200)
+        self.assertNotIn("platform_test_fixture", self.decide([real])[real["id"]]["reasons"])
+
+    def test_amount_quoted_by_an_outsider_is_not_the_projects_offer(self):
+        # FinesseStudioLab/Trivela#1702: a reporter asks whether SECURITY.md's rewards are still paid.
+        body = ("Hello, SECURITY.md lists a bug bounty program with Critical rewards of $2,500-$5,000+. Could you please "
+                "confirm that this program is currently active and funded?")
+        r = row(1702, "Bug bounty reward confirmation", body=body, labels=(), assoc="NONE", owner="FinesseStudioLab",
+                repo="Trivela")
+        d = self.decide([r])[r["id"]]
+        self.assertEqual(d["decision"], e.SKIP)
+        self.assertIn("amount_stated_by_non_maintainer", d["reasons"])
+        maintainer = dict(r, signals=dict(r["signals"], author_association="OWNER"))
+        self.assertNotIn("amount_stated_by_non_maintainer", self.decide([maintainer])[r["id"]]["reasons"])
+        labelled = dict(r, signals=dict(r["signals"], labels=["bounty"]))
+        self.assertNotIn("amount_stated_by_non_maintainer", self.decide([labelled])[r["id"]]["reasons"])
+        # Found by the Algora query: the bot's comment is read before the amount is judged.
+        found = dict(r, signals=dict(r["signals"], discovered_by=["algora_comments"]))
+        self.assertNotIn("amount_stated_by_non_maintainer", self.decide([found])[r["id"]]["reasons"])
+        bot = {"body": "## 💎 $2,500 bounty • algora.io", "author_association": "NONE", "user": ALGORA_BOT}
+        backed = self.decide([found], FakeReader(routes("FinesseStudioLab", "Trivela", 1702, comments=[bot])))[r["id"]]
+        self.assertNotIn("amount_stated_by_non_maintainer", backed["reasons"])
+        silent = self.decide([found], FakeReader(routes("FinesseStudioLab", "Trivela", 1702, comments=[{"body": "+1"}])))
+        self.assertIn("amount_stated_by_non_maintainer", silent[r["id"]]["reasons"], "applies once comments show no backing")
+
+
+class DiscoveryFeedbackTests(unittest.TestCase):
+    """Noise repositories found by the engine are left out of the next searches."""
+
+    def bulk(self, n, owner="d", repo="tmplpath"):
+        return [row(i, "[loaders] Task number %d with details" % i, reward=50, owner=owner, repo=repo) for i in range(1, n + 1)]
+
+    def test_noise_repositories_are_recorded_and_lapse(self):
+        good = row(500, "[Bounty $300] Fix crash", body="Acceptance criteria /attempt algora", reward=300)
+        mem = e.Memory(None)
+        result = e.run({"top": self.bulk(9) + self.bulk(5, repo="small") + [good]}, None, mem, set(), now=NOW)
+        self.assertEqual(result["discovery_feedback"]["exclude_repos"], ["d/tmplpath"],
+                         "fewer than NOISE_REPO_MIN listings, or any kept listing, is not noise")
+        self.assertEqual(mem.excluded_repos(NOW), ["d/tmplpath"])
+        self.assertEqual(mem.excluded_repos(NOW + timedelta(days=15)), [], "an exclusion lapses so the repo is seen again")
+
+    def test_repository_with_a_kept_listing_is_not_noise(self):
+        rows = self.bulk(9)
+        rows[0] = row(1, "[loaders] Task number 1 with details", body="💎 Bounty via algora /attempt", reward=50,
+                      owner="d", repo="tmplpath")  # a known rail lifts the bulk rule for this listing
+        result = e.run({"top": rows}, None, e.Memory(None), set(), now=NOW)
+        self.assertEqual(result["discovery_feedback"]["exclude_repos"], [])
+
+    def test_scanner_reads_exclusions_from_engine_memory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "mem dir" / "memory.sqlite3")
+            mem = e.Memory(path)
+            mem.exclude_repos({"d/tmplpath": (9, "bulk_listing_repo"), "z/bounty-plaza": (14, "bounty_aggregator_repo")}, NOW)
+            mem.commit()
+            mem.close()
+            at = NOW.isoformat(timespec="seconds")
+            self.assertEqual(b.load_exclusions(path, at=at), ["z/bounty-plaza", "d/tmplpath"])
+            self.assertEqual(b.load_exclusions(path, at=(NOW + timedelta(days=15)).isoformat(timespec="seconds")), [])
+            old = Path(folder) / "old.sqlite3"
+            import sqlite3
+            sqlite3.connect(str(old)).close()  # an older memory without the table
+            self.assertEqual(b.load_exclusions(str(old), at=at), [])
+            self.assertEqual(b.load_exclusions(str(Path(folder) / "missing.sqlite3"), at=at), [])
+
+    def test_exclusions_fit_github_query_limits(self):
+        day = datetime(2026, 12, 15).date()
+        many = ["owner-%02d/a-rather-long-repository-name-%02d" % (i, i) for i in range(12)]
+        for q in b.github_queries(day, exclude=many):
+            self.assertLessEqual(len(q), b.MAX_QUERY_CHARS)
+            self.assertLessEqual(q.count(" -repo:"), b.MAX_EXCLUDED_PER_QUERY)
+            self.assertGreaterEqual(q.count(" -repo:"), 1)
+        qs = b.github_queries(day, exclude=["a/b", "bad name; drop", "../x", 7, "c/d"])
+        self.assertTrue(all(q.endswith(" -repo:a/b -repo:c/d") for q in qs), qs)
+        self.assertEqual(b.github_queries(day), [q.replace(" -repo:a/b -repo:c/d", "") for q in qs])
+
+    def test_dead_query_and_yield_are_reported(self):
+        stats = [{"name": "algora_comments", "total_count": 0, "fetched": 0, "truncated": False, "excluded_repos": 0},
+                 {"name": "bounty_title", "total_count": 1208, "fetched": 300, "truncated": True, "excluded_repos": 5}]
+        r = row(1, "[Bounty $300] Fix crash", body="Acceptance criteria /attempt algora", reward=300)
+        r["signals"]["discovered_by"] = ["bounty_title"]
+        result = e.run({"top": [r], "query_stats": stats, "excluded_repos": ["d/tmplpath", 3]}, None, e.Memory(None), set(),
+                       now=NOW)
+        audit = result["self_audit"]
+        self.assertIn("Discovery query algora_comments returned no results: check its syntax or retire it.", audit["reflection"])
+        self.assertEqual(audit["discovery"]["bounty_title"]["listings"], 1)
+        self.assertEqual(audit["discovery"]["bounty_title"]["kept"], 1)
+        self.assertTrue(audit["discovery"]["bounty_title"]["truncated"])
+        self.assertEqual(audit["excluded_from_discovery"], ["d/tmplpath"])
+        md = e.markdown(result)
+        self.assertIn("### Discovery", md)
+        self.assertIn("1208 matches, 300 fetched (truncated) · 5 noise repositories left out", md)
+        self.assertIn("Left out of this scan: d/tmplpath", md)
 
 
 if __name__ == "__main__":

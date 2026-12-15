@@ -20,7 +20,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -47,19 +47,21 @@ jobs:
           python -m unittest discover -s tests -p 'test_everest_host_preflight.py' -v
           python scripts/everest_host_preflight.py --output artifacts/everest-host-preflight.json
           bash -n scripts/everest_local_devnet.sh
-      - name: Query live public feeds over HTTPS
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          python crypto/bounty_hunter.py scan --db artifacts/bounties.sqlite3 --output artifacts/latest-bounties.json --limit 1000
-          python crypto/bounty_hunter.py report --db artifacts/bounties.sqlite3 --output artifacts/earnings-report.json
-          python crypto/bounty_triage.py --input artifacts/latest-bounties.json --output-dir artifacts/
       - name: Restore opportunity working memory
+        # Restored before the scan: discovery reads the noise repositories the last engine run recorded.
         uses: actions/cache/restore@v4
         with:
           path: memory/opportunity-memory.sqlite3
           key: opportunity-memory-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: opportunity-memory-
+      - name: Query live public feeds over HTTPS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python crypto/bounty_hunter.py scan --db artifacts/bounties.sqlite3 --output artifacts/latest-bounties.json --limit 1000 \
+            --exclude-from memory/opportunity-memory.sqlite3
+          python crypto/bounty_hunter.py report --db artifacts/bounties.sqlite3 --output artifacts/earnings-report.json
+          python crypto/bounty_triage.py --input artifacts/latest-bounties.json --output-dir artifacts/
       - name: RHNS opportunity decisions (read-only; proposes actions, never acts)
         id: rhns
         # Advisory only: a failure here must not block AutoHunt, the evidence map or the queue push.

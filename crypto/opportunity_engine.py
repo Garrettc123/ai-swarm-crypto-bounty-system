@@ -67,6 +67,7 @@ CLAIM_COMMENT = re.compile(
 TOKEN_TITLE = re.compile(r"\[\s*\d[\d,.]*\s*([A-Za-z]{2,6})\s*\]")
 CASH_TICKERS = {"usd", "usdc", "usdt", "dai", "eur", "gbp", "btc", "sats", "sat", "eth"}
 AGGREGATOR_REPO = re.compile(r"bount(y|ies)", re.I)
+TRAP_REPO = re.compile(r"(bot[-_]?trap|honey[-_]?pot|agent[-_]?trap)", re.I)
 SOLICITATION = re.compile(r"(payout address|send (the )?(fee|deposit)|connect (your )?wallet|seed phrase|private key)", re.I)
 RAILS = (
     ("algora", re.compile(r"(algora|/attempt|💎\s*bounty)", re.I)),
@@ -78,6 +79,9 @@ RAILS = (
     ("issuehunt", re.compile(r"issuehunt", re.I)),
 )
 MAINTAINER = {"OWNER", "MEMBER", "COLLABORATOR"}
+# A listing that says it copies another repository's issue ("Source URL: <other repo issue>").
+MIRROR_MARKER = re.compile(r"(source\s*url|original\s*(link|issue|url)|原始链接|mirror(ed)?\s*(of|from|notice)|\bmirror\b)", re.I)
+ANY_ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/issues/\d+")
 
 # Sub-symbolic layer: explicit, bounded weights (sum of positive weights = 1.0).
 WEIGHTS = {
@@ -264,7 +268,12 @@ def perceive_text(row: dict) -> Perception:
     title = str(row.get("title") or "")
     body = str(sig.get("body_excerpt") or "")
     text = title + "\n" + body
+    m = ISSUE_URL.fullmatch(str(row.get("url") or ""))
+    own_repo = (m[1] + "/" + m[2]).lower() if m else ""
+    external = {(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {own_repo}
     return Perception("text", True, {
+        "mirror_of_external_issue": bool(MIRROR_MARKER.search(body) and external),
+        "rails_named": sum(bool(rx.search(text)) for _, rx in RAILS),
         "noise_title": bool(NOISE_TITLE.search(title)),
         "non_cash_only": (bool(NON_CASH_REWARD.search(title)) and not CASH_REWARD.search(title)) or any(
             m.group(1).lower() not in CASH_TICKERS for m in TOKEN_TITLE.finditer(title)),
@@ -417,6 +426,13 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
             vetoes.append("bulk_listing_repo(%d)" % n)
         if _norm_title(str(row.get("title") or "")) in population["mirrored"]:
             vetoes.append("mirrored_listing")
+    if name and TRAP_REPO.search(name):
+        vetoes.append("bot_trap_repository")
+    # Checked before any rail-based exemption: a copied listing inherits the original's rail text.
+    if t.get("mirror_of_external_issue"):
+        vetoes.append("mirror_of_external_issue")
+    if (t.get("rails_named") or 0) >= 3:
+        vetoes.append("conflicting_payout_rails(%d)" % t["rails_named"])
     if t.get("noise_title"):
         vetoes.append("not_a_bounty_task(noise_title)")
     if t.get("non_cash_only"):

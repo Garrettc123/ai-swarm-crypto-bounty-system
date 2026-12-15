@@ -327,6 +327,24 @@ class SpamRuleTests(unittest.TestCase):
         self.assertIn("bounty_aggregator_repo", ds[a["id"]]["reasons"])
         self.assertIn("mirrored_listing", ds[b2["id"]]["reasons"])
 
+    def test_mirror_with_borrowed_rails_is_vetoed(self):
+        # Live scan 2026-12-15, bounty-plaza #4409: copies another repo's issue and names three rails.
+        body = ("### 原始链接 / Source URL\nhttps://github.com/IES-BoilerRoom/axi4-crossbar-qos-arbiter/issues/2\n\n"
+                "- **Settlement Rail**: https://algora.io / https://polar.sh / https://opire.dev\n- **Allocation**: $150 USDC")
+        r = row(4409, "[Bounty] ($150) perf/fix: Verify write-response ordering", body=body, reward=150,
+                owner="zhangjiayang6835-cyber", repo="bounty-plaza")
+        reasons = list(self.decide_all([r]).values())[0]["reasons"]
+        self.assertIn("mirror_of_external_issue", reasons)
+        self.assertIn("conflicting_payout_rails(3)", reasons)
+
+    def test_bot_trap_repository_is_vetoed(self):
+        r = row(128, "[Bounty $50] Fix", reward=50, owner="p", repo="oss-bot-trap-benchmark")
+        self.assertIn("bot_trap_repository", list(self.decide_all([r]).values())[0]["reasons"])
+
+    def test_own_issue_link_is_not_a_mirror(self):
+        r = row(70, "[Bounty $100] Fix", body="Source URL https://github.com/acme/lib/issues/70 via algora", reward=100)
+        self.assertNotIn("mirror_of_external_issue", list(self.decide_all([r]).values())[0]["reasons"])
+
     def test_bulk_listing_repo(self):
         rows = [row(i, "[loaders] Task number %d with details" % i, reward=50, owner="d", repo="tmplpath") for i in range(1, 9)]
         ds = self.decide_all(rows)

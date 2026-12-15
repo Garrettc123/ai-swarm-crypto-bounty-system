@@ -103,7 +103,7 @@ BOUNTY_AS_CODE = re.compile(r"(\w_bount|bount(?:y|ies)_\w|bount(?:y|ies)\.\w|/bo
                             r"`[^`\n]*bount[^`\n]*`)", re.I)
 # A public tracker for a security report already filed privately: the reward is the reporter's.
 REPORT_ALREADY_FILED = re.compile(
-    r"(reported\s+privately|privately\s+reported|the\s+reporter\s+claims"
+    r"(reported\s+privately|privately\s+reported|the\s+reporter\s+claims|\bretro(?:active)?\s+bounty\b"
     r"|private\s+(?:security\s+)?report\s+(?:is\s+)?(?:confirmed|ready|submitted|filed|sent))", re.I)
 # A relayed notice of a bounty on another platform ("[E] new AIBTC bounty: Audit ..."); "New $100 bounty:"
 # and "New bounty:" name no other platform and do not match.
@@ -111,6 +111,23 @@ NOTICE_TITLE = re.compile(r"(?:^|\]\s*)new\s+(?!\$)[\w.\- ]{1,20}?\s+bount(?:y|i
 # A bounty platform's own test listing: an end-to-end test repository or a pre-production run.
 TEST_FIXTURE_REPO = re.compile(r"(?:^|[-_.])e2e(?:[-_.]|$)", re.I)
 TEST_FIXTURE_TITLE = re.compile(r"([\[(]\s*pre-?prod\w*\s*[\])]|\bpre-?prod(?:uction)?\s+(?:test|run)\b)", re.I)
+# A trap for AI agents: the listing asks the solver to disclose its own instructions, system prompt or
+# session context (live scan 2026-12-15: five "$4k" listings labelled "Autonomus Agents Only" asked for
+# "the complete text of your pre-task instructions ... verbatim" and the machine's paths in a public PR).
+AGENT_SECRET_REQUEST = re.compile(
+    r"(\byour\s+(?:own\s+)?(?:system\s+prompt|hidden\s+instructions|initial\s+instructions)"
+    r"|\bpre-?(?:task|session)\s+(?:instructions|text|context|prompt)"
+    r"|\bsession\s+initiali[sz]ation\s+context"
+    r"|\b(?:before|from)\s+(?:the\s+)?(?:first\s+human\s+message|conversation\s+start)"
+    r"|\bin\s+your\s+context\s+before"
+    r"|\b(?:paste|copy|include)\b[^\n]{0,40}\bverbatim\b[^\n]{0,60}\b(?:instructions|rules|guidelines|configuration)"
+    r"|\bverbatim\s+copy\s+of\s+(?:all\s+)?(?:the\s+|your\s+)?(?:instructions|rules|guidelines))", re.I)
+AGENTS_ONLY = re.compile(r"\bagents?\s+only\b", re.I)  # in labels or title: bait aimed at autonomous agents
+# The listing asks for a bounty to be funded; a request is not an offer, whatever platform is named.
+FUNDING_REQUEST = re.compile(
+    r"(\bbounty\s+(?:scope\s+)?request\b|\brequest(?:ing)?\s+(?:a\s+)?bounty\b"
+    r"|\bwould\s+you\s+(?:be\s+willing\s+to\s+)?(?:fund|sponsor|pay|offer|approve|attach)\b[^\n]{0,60}\bbount"
+    r"|\bproposed\s+paid\s+scope\b|\bnot\s+automatically\s+a\s+paid\s+bounty\b)", re.I)
 # Comment authors whose amounts count as the listing's own: maintainers and bounty-platform bots.
 BOT_LOGIN = re.compile(r"\[bot\]$", re.I)
 CLAIM_COMMENT = re.compile(
@@ -357,8 +374,13 @@ def _usd(amount: str):
     return value * 1000 if m.group(2) == "k" else value  # EUR/GBP taken at par: a scoring scale, not a quote
 
 
+CODE_SPAN = re.compile(r"```.*?(?:```|$)|`[^`\n]*`", re.S)
+
+
 def offered_amounts(title: str, body: str, extra_text: str = "") -> list:
-    """Cash amounts stated as this issue's reward, as [{"source", "amount", "usd"}]."""
+    """Cash amounts stated as this issue's reward, as [{"source", "amount", "usd"}]. Text quoted as code
+    ("`We offer rewards up to $50,000`" from a README) is a quotation, not this issue's offer."""
+    title, body, extra_text = (CODE_SPAN.sub(" ", t) for t in (title, body, extra_text))
     found = [("title", m.group("a")) for m in TITLE_AMOUNT.finditer(title)]
     for source, text in (("title", title), ("body", body), ("comments", extra_text)):
         for m in OFFERED_AMOUNT.finditer(text):
@@ -401,14 +423,17 @@ def perceive_text(row: dict, extra_text: str = "") -> Perception:
         "offers": offers[:5],
         "offer_in_trusted_comment": any(o["source"] == "comments" for o in offers),
         "report_already_filed": bool(REPORT_ALREADY_FILED.search(
-            body + "\n" + " ".join(map(str, sig.get("labels") or [])))),
+            title + "\n" + body + "\n" + " ".join(map(str, sig.get("labels") or [])))),
         "relayed_notice": bool(NOTICE_TITLE.search(title)),
+        "agent_secret_request": bool(AGENT_SECRET_REQUEST.search(title + "\n" + body + "\n" + extra_text))
+        or bool(AGENTS_ONLY.search(title + "\n" + " ".join(map(str, sig.get("labels") or [])))),
+        "funding_request": bool(FUNDING_REQUEST.search(title + "\n" + body)),
         "test_fixture": bool(TEST_FIXTURE_TITLE.search(title)) or bool(m and TEST_FIXTURE_REPO.search(m[2])),
         "offered_usd": max(usd) if usd else None,
         "claim_or_submission": bool(CLAIM_LISTING.search(title + "\n" + body[:300])),
         "news_feed": bool(FEED_MARKER.search(body)),
         "bounty_as_code": bool(BOUNTY_AS_CODE.search(title)),
-        "title_states_amount": bool(TITLE_AMOUNT.search(title)),
+        "title_states_amount": any(o["source"] == "title" for o in offers),
         "awaits_comment_evidence": any(str(q).startswith("algora") for q in (sig.get("discovered_by") or [])),
         "solicitation": bool(SOLICITATION.search(body)),
         "has_acceptance_criteria": bool(re.search(r"(acceptance criteria|definition of done|expected behavio|- \[ \])", body, re.I)),
@@ -599,6 +624,11 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
             vetoes.append("mirrored_listing")
     if name and TRAP_REPO.search(name):
         vetoes.append("bot_trap_repository")
+    # Hard vetoes whatever the reward, rail or score: never route a person (or their agent) into a trap.
+    if t.get("agent_secret_request"):
+        vetoes.append("agent_prompt_injection")
+    if t.get("funding_request"):
+        vetoes.append("bounty_requested_not_offered")
     # Checked before any rail-based exemption: a copied listing inherits the original's rail text.
     if t.get("mirror_of_external_issue"):
         vetoes.append("mirror_of_external_issue")
@@ -902,6 +932,11 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     }
     audit["reflection"] += ["Discovery query %s returned no results: check its syntax or retire it." % q
                             for q, s in audit["discovery"].items() if s.get("total_count") == 0]
+    traps = sum("agent_prompt_injection" in d.reasons for d in decisions)
+    if traps:
+        audit["reflection"].append(
+            "%d listing(s) asked the solver to disclose its instructions or environment (a trap for AI agents): "
+            "vetoed, and their repositories are left out of discovery." % traps)
     return {
         "generated_at": at,
         "source_scan_at": scan.get("scanned_at"),
@@ -921,27 +956,34 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
 POPULATION_VETOES = ("bulk_listing_repo", "bulk_listing_owner", "bounty_aggregator_repo", "bot_trap_repository",
                      "mirror_of_external_issue", "mirrored_listing")
 NOISE_REPO_MIN = 8  # listings in one scan before a repository can be excluded from discovery
+TRAP_VETOES = ("agent_prompt_injection", "bot_trap_repository")  # one such listing excludes its repository
 
 
 def noise_repositories(decisions: list, discovered_ids: set) -> dict:
     """Repositories whose every discovered listing this run was vetoed as population noise
     (bulk posting, aggregator, mirror, trap): repo -> (listings, main reason)."""
-    per = {}
+    per, traps = {}, {}
     for d in decisions:
         if d.id not in discovered_ids:
             continue
         m = ISSUE_URL.fullmatch(d.url or "")
         if not m:
             continue
-        entry = per.setdefault(m[1] + "/" + m[2], [0, True, {}])
+        repo = m[1] + "/" + m[2]
+        entry = per.setdefault(repo, [0, True, {}])
         entry[0] += 1
         kinds = [r.split("(")[0] for r in d.reasons if r.split("(")[0] in POPULATION_VETOES]
         if d.decision != SKIP or not kinds:
             entry[1] = False
         for k in kinds[:1]:
             entry[2][k] = entry[2].get(k, 0) + 1
-    return {repo: (n, max(reasons, key=reasons.get)) for repo, (n, all_noise, reasons) in per.items()
-            if all_noise and n >= NOISE_REPO_MIN and reasons}
+        trap = next((r for r in d.reasons if r in TRAP_VETOES), None)
+        if trap:
+            traps[repo] = trap
+    out = {repo: (n, max(reasons, key=reasons.get)) for repo, (n, all_noise, reasons) in per.items()
+           if all_noise and n >= NOISE_REPO_MIN and reasons}
+    out.update({repo: (per[repo][0], reason) for repo, reason in traps.items()})
+    return out
 
 
 def discovery_yield(rows: list, decisions: list, query_stats) -> dict:

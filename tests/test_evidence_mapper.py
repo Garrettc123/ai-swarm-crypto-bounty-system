@@ -75,6 +75,28 @@ fn another() {}
         with self.assertRaises(ValueError):
             verify_autohunt_queue(closed, self.review, self.policy)
 
+    def test_closed_competition_is_a_typed_skip_not_integrity_failure(self):
+        from crypto.evidence_mapper import CompetitionNotOpen
+        closed = compile_queue(self.policy, self.manifest, self.review, None,
+                               at=datetime(2026, 12, 1, 12, tzinfo=timezone.utc))
+        with self.assertRaises(CompetitionNotOpen):
+            verify_autohunt_queue(closed, self.review, self.policy)
+        tampered = dict(closed, competition_window="open")
+        with self.assertRaises(ValueError) as ctx:
+            verify_autohunt_queue(tampered, self.review, self.policy)
+        self.assertNotIsInstance(ctx.exception, CompetitionNotOpen)
+
+    def test_write_skip_records_zero_claims(self):
+        import tempfile
+        from pathlib import Path
+        from crypto.evidence_mapper import write_skip
+        with tempfile.TemporaryDirectory() as d:
+            skip = write_skip({"competition_window": "closed"}, Path(d))
+            self.assertEqual(skip["status"], "skipped")
+            self.assertEqual(skip["findings_verified"], 0)
+            self.assertTrue((Path(d) / "evidence-map-skipped.json").is_file())
+            self.assertFalse((Path(d) / "evidence-map.json").exists())
+
     def test_pinned_source_authentication_catches_substitution(self):
         # The fixture simulates offline content, not real pinned project files.
         with self.assertRaises(ValueError):

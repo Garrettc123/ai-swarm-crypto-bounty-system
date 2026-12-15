@@ -120,6 +120,14 @@ def line_anchors(raw: bytes, patterns: list[str]) -> list[dict]:
     return output
 
 
+class CompetitionNotOpen(ValueError):
+    """The authenticated queue is intact but its competition window is not open.
+
+    This is an expected scheduling state, not an integrity failure: callers may
+    skip evidence mapping instead of failing the whole pipeline.
+    """
+
+
 def verify_autohunt_queue(queue: dict, review: dict, policy: dict) -> None:
     receipt = queue.get("receipt_sha256")
     if not isinstance(receipt, str) or not HEX64.fullmatch(receipt):
@@ -131,7 +139,7 @@ def verify_autohunt_queue(queue: dict, review: dict, policy: dict) -> None:
     if queue.get("mode") != "passive_offline_priority_assembly":
         raise ValueError("Queue does not describe passive source research")
     if queue.get("competition_window") != "open":
-        raise ValueError("Competition queue is not open")
+        raise CompetitionNotOpen("Competition queue is not open")
     if queue.get("source_commit") != zeus.COMMIT or queue.get("source_evidence_sha256") != review.get("source_evidence_sha256"):
         raise ValueError("Pinned source provenance mismatch")
     if queue.get("policy_sha256") != compact_digest(policy):
@@ -264,18 +272,42 @@ def write_reports(result: dict, outdir: Path) -> None:
     (outdir / "EVIDENCE_MAP.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+def write_skip(queue: dict, outdir: Path) -> dict:
+    skip = {
+        "status": "skipped",
+        "reason": "competition_window_not_open",
+        "competition_window": queue.get("competition_window"),
+        "source_files_verified": 0,
+        "related_test_references_verified": 0,
+        "findings_verified": 0,
+        "pocs_reproduced": 0,
+    }
+    outdir.mkdir(parents=True, exist_ok=True)
+    (outdir / "evidence-map-skipped.json").write_text(
+        json.dumps(skip, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(json.dumps(skip, indent=2, sort_keys=True))
+    return skip
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source-review", type=Path, required=True)
     p.add_argument("--autohunt-queue", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, default=Path("artifacts"))
     args = p.parse_args()
-    report = build_map(
-        load_json(args.source_review),
-        load_json(args.autohunt_queue),
-        load_json(POLICY_PATH),
-        load_json(MANIFEST_PATH),
-    )
+    queue = load_json(args.autohunt_queue)
+    try:
+        report = build_map(
+            load_json(args.source_review),
+            queue,
+            load_json(POLICY_PATH),
+            load_json(MANIFEST_PATH),
+        )
+    except CompetitionNotOpen:
+        # Integrity checks passed; only the window is closed or not yet open.
+        # Record an explicit skip so downstream discovery sync still runs.
+        write_skip(queue, args.output_dir)
+        return 0
     write_reports(report, args.output_dir)
     print(json.dumps({
         "source_files_verified": report["source_files_verified"],

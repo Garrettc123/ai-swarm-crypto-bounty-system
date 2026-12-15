@@ -56,8 +56,11 @@ NOISE_TITLE = re.compile(
     r"每日|自动更新|信息流|pulse|scout|scanner|coordination|candidate events|availability of open bounties)",
     re.I,
 )
-# A non-cash reward needs an amount ("5 RTC", "100 points"); a bare task word ("Fix NFT parser") is not one.
-NON_CASH_REWARD = re.compile(r"\b\d[\d,.]*\s*(RTC|MRG|points?|xp|karma|nfts?)\b(?!\s*usd)", re.I)
+# A non-cash reward needs an amount in reward context: "[BOUNTY: 5 RTC]", "reward: 100 points",
+# "(50 XP)". Task wording such as "Fix NFT parser" or "Fix 5 NFT metadata errors" is not a reward.
+NON_CASH_REWARD = re.compile(
+    r"(\b(bounty|reward|prize|payout|earn|pays?)\b[^\n\]\)]{0,20}?|[\[(][^\n\]\)]{0,20}?)"
+    r"\b\d[\d,.]*\s*(RTC|MRG|points?|xp|karma|nfts?)\b(?!\s*usd)", re.I)
 CASH_REWARD = re.compile(r"(\$\s?\d|\d\s?(usd|usdc|usdt|eur|€|£)|\bsats?\b|\bbtc\b|¥\s?\d)", re.I)
 CLAIM_COMMENT = re.compile(
     r"(^\s*/attempt\b|/opire\s+try|^\s*/claim\b|i\s+would\s+like\s+to\s+(work|reserve|take|claim)|"

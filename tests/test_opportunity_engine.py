@@ -320,6 +320,14 @@ class CodeRabbitReviewTests(unittest.TestCase):
         self.assertNotIn("non_cash_reward", d["reasons"])
         self.assertGreaterEqual(d["stage_reached"], 2)
 
+    def test_numbered_task_words_need_reward_context(self):
+        for title in ("Fix 5 NFT metadata errors", "Add 3 points to the chart axis"):
+            r = row(88, title, labels=("bounty",))
+            self.assertNotIn("non_cash_reward", self.run_engine([r], None)["decisions"][0]["reasons"], title)
+        for title in ("[BOUNTY: 5 RTC] Post RustChain", "Write docs (reward: 100 points)", "Fix parser (50 XP)"):
+            r = row(89, title)
+            self.assertIn("non_cash_reward", self.run_engine([r], None)["decisions"][0]["reasons"], title)
+
     def test_low_score_comment_discovered_listing_is_enriched(self):
         r = row(86, "Crash when exporting large files", labels=(), created=20, comments=2, assoc="NONE")
         r["signals"]["discovered_by"] = ["algora_comments"]

@@ -62,6 +62,9 @@ CLAIM_COMMENT = re.compile(
     r"i\s+will\s+work\s+on|working\s+on\s+(this|it)\b|let\s+me\s+(take|work))",
     re.I | re.M,
 )
+TOKEN_TITLE = re.compile(r"\[\s*\d[\d,.]*\s*([A-Za-z]{2,6})\s*\]")
+CASH_TICKERS = {"usd", "usdc", "usdt", "dai", "eur", "gbp", "btc", "sats", "sat", "eth"}
+AGGREGATOR_REPO = re.compile(r"bount(y|ies)", re.I)
 SOLICITATION = re.compile(r"(payout address|send (the )?(fee|deposit)|connect (your )?wallet|seed phrase|private key)", re.I)
 RAILS = (
     ("algora", re.compile(r"(algora|/attempt|💎\s*bounty)", re.I)),
@@ -200,7 +203,8 @@ def perceive_text(row: dict) -> Perception:
     text = title + "\n" + body
     return Perception("text", True, {
         "noise_title": bool(NOISE_TITLE.search(title)),
-        "non_cash_only": bool(NON_CASH_REWARD.search(title)) and not CASH_REWARD.search(title),
+        "non_cash_only": (bool(NON_CASH_REWARD.search(title)) and not CASH_REWARD.search(title)) or any(
+            m.group(1).lower() not in CASH_TICKERS for m in TOKEN_TITLE.finditer(title)),
         "cash_stated": bool(CASH_REWARD.search(text)) or row.get("reward_max_usd") is not None,
         "solicitation": bool(SOLICITATION.search(body)),
         "has_acceptance_criteria": bool(re.search(r"(acceptance criteria|definition of done|expected behavio|- \[ \])", body, re.I)),
@@ -311,12 +315,40 @@ def _score(p: dict, row: dict, now: datetime) -> tuple[float, dict]:
     return round(total, 3), {k: round(v, 3) for k, v in parts.items()}
 
 
-def symbolic_vetoes(p: dict, row: dict, own_owners: set) -> list:
+def _norm_title(title: str) -> str:
+    t = re.sub(r"\[[^\]]*\]|[^a-z0-9 ]", " ", title.lower())
+    return " ".join(t.split())[:80]
+
+
+def population_signals(rows: list) -> dict:
+    """Signals that only exist across the whole scan: bulk-posting repos and mirrored titles."""
+    per_repo, title_repos = {}, {}
+    for r in rows:
+        m = ISSUE_URL.fullmatch(r.get("url") or "")
+        if not m:
+            continue
+        repo = (m[1] + "/" + m[2]).lower()
+        per_repo[repo] = per_repo.get(repo, 0) + 1
+        title_repos.setdefault(_norm_title(str(r.get("title") or "")), set()).add(repo)
+    return {"per_repo": per_repo, "mirrored": {t for t, repos in title_repos.items() if len(repos) > 1 and len(t) > 12}}
+
+
+def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None = None) -> list:
     t, lab, act, prs, repo = (p[m].signals for m in ("text", "labels", "activity", "linked_prs", "repo"))
-    owner = (ISSUE_URL.match(row.get("url") or "") or [None, ""])[1]
+    m = ISSUE_URL.fullmatch(row.get("url") or "")
+    owner, name = (m[1], m[2]) if m else ("", "")
     vetoes = []
     if owner and owner.lower() in own_owners:
         vetoes.append("own_repository")
+    known_rail = bool(p["rail"].signals.get("rail"))
+    if name and AGGREGATOR_REPO.search(name) and not known_rail:
+        vetoes.append("bounty_aggregator_repo")
+    if population and m:
+        n = population["per_repo"].get((owner + "/" + name).lower(), 0)
+        if n >= 6 and not known_rail:
+            vetoes.append("bulk_listing_repo(%d)" % n)
+        if _norm_title(str(row.get("title") or "")) in population["mirrored"]:
+            vetoes.append("mirrored_listing")
     if t.get("noise_title"):
         vetoes.append("not_a_bounty_task(noise_title)")
     if t.get("non_cash_only"):
@@ -340,6 +372,8 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set) -> list:
     reward = row.get("reward_max_usd")
     if isinstance(reward, (int, float)) and reward >= 5000 and p["repo"].observed and repo.get("stars", 0) < 50:
         vetoes.append("implausible_reward_for_repo_size")
+    if p["repo"].observed and repo.get("stars", 0) < 10 and not known_rail:
+        vetoes.append("low_trust_repo(%d_stars)" % repo.get("stars", 0))
     return vetoes
 
 
@@ -366,8 +400,9 @@ def plan_actions(decision: str, row: dict, p: dict) -> list:
     return actions
 
 
-def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memory_rec: dict | None) -> Decision:
-    vetoes = symbolic_vetoes(p, row, own_owners)
+def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memory_rec: dict | None,
+           population: dict | None = None) -> Decision:
+    vetoes = symbolic_vetoes(p, row, own_owners, population)
     score, parts = _score(p, row, now)
     coverage = sum(p[m].observed for m in MODALITIES) / len(MODALITIES)
     confidence = round(0.5 * coverage + 0.5 * (1.0 if vetoes else min(1.0, abs(score - 0.55) * 2 + 0.3)), 3)
@@ -402,18 +437,19 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
 
 # ---- Hierarchical progression ---------------------------------------------------------
 
-def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: set, memory_rec=None) -> Decision:
+def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: set, memory_rec=None,
+             population: dict | None = None) -> Decision:
     """Stage 1: text/labels/rail (free). Stage 2: activity + linked PRs (2 calls).
     Stage 3: repository health (1 call). A symbolic veto stops progression early."""
     p = {m: Perception(m, False) for m in MODALITIES}
     p["text"], p["labels"], p["rail"] = perceive_text(row), perceive_labels(row), perceive_rail(row)
     p["activity"] = perceive_activity(row, None, now)
     stage = 1
-    if symbolic_vetoes(p, row, own_owners) or reader is None or row.get("platform") != "github":
-        return decide(row, p, now, own_owners, stage, memory_rec)
+    if symbolic_vetoes(p, row, own_owners, population) or reader is None or row.get("platform") != "github":
+        return decide(row, p, now, own_owners, stage, memory_rec, population)
     m = ISSUE_URL.fullmatch(row.get("url") or "")
     if not m:
-        return decide(row, p, now, own_owners, stage, memory_rec)
+        return decide(row, p, now, own_owners, stage, memory_rec, population)
     owner, repo, number = m.groups()
     try:
         comments = reader.get("/repos/%s/%s/issues/%s/comments?per_page=100" % (owner, repo, number))
@@ -423,13 +459,13 @@ def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: 
         p["linked_prs"] = perceive_linked_prs(timeline if isinstance(timeline, list) else None)
         extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments or [] if isinstance(comments, list))
         p["rail"] = perceive_rail(row, extra)
-        if symbolic_vetoes(p, row, own_owners):
-            return decide(row, p, now, own_owners, stage, memory_rec)
+        if symbolic_vetoes(p, row, own_owners, population):
+            return decide(row, p, now, own_owners, stage, memory_rec, population)
         p["repo"] = perceive_repo(reader.get("/repos/%s/%s" % (owner, repo)), now)
         stage = 3
     except BudgetExhausted:
         pass
-    return decide(row, p, now, own_owners, stage, memory_rec)
+    return decide(row, p, now, own_owners, stage, memory_rec, population)
 
 
 def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set, now: datetime | None = None,
@@ -438,18 +474,21 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         raise ValueError("scan JSON must contain a top array")
     now = now or datetime.now(timezone.utc)
     at = now.isoformat(timespec="seconds")
-    rows = [r for r in scan["top"] if isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("url"), str)]
+    all_rows = [r for r in scan["top"] if isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("url"), str)]
+    # Coding bounties only; security programs (Immunefi) need a real finding and stay in triage-report.json.
+    rows = [r for r in all_rows if r.get("platform") == "github"]
+    population = population_signals(rows)
     # Spend enrichment budget on the most promising listings first (stage-1 score).
     pre = []
     for r in rows:
-        d = evaluate(r, None, now, own_owners, memory.recall(r["id"]))
+        d = evaluate(r, None, now, own_owners, memory.recall(r["id"]), population)
         pre.append((d, r))
     pre.sort(key=lambda dr: (dr[0].decision == SKIP, -dr[0].score))
     decisions, enriched = [], 0
     for d, r in pre:
         if d.decision != SKIP and reader is not None and r.get("platform") == "github" and enriched < max_enrich:
             enriched += 1
-            d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]))
+            d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]), population)
         memory.remember(d, d.modalities["activity"].get("claims"), at)
         decisions.append(d)
     decisions.sort(key=lambda d: (DECISION_ORDER[d.decision], -d.score))
@@ -462,6 +501,7 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     actionable = [d for d in decisions if d.decision != SKIP]
     audit = {
         "listings_in": len(rows),
+        "security_programs_not_scored": len(all_rows) - len(rows),
         "enriched_with_api": enriched,
         "api_requests_used": reader.used if reader else 0,
         "api_errors": (reader.errors[:10] if reader else []),

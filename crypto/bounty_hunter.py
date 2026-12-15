@@ -14,6 +14,7 @@ import aiohttp
 
 IMMUNEFI="https://immunefi.com/public-api/bounties.json"
 GITHUB="https://api.github.com/search/issues"
+SEARCH_SPACING_SECONDS=7
 LOG=logging.getLogger("bounty_hunter")
 
 def now():
@@ -100,7 +101,7 @@ def github_queries(today=None):
     return [
         'is:issue is:open label:"\U0001F48E Bounty" no:assignee comments:<6 created:>='+d21,
         "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
-        'is:issue is:open "bounty" "$" in:title no:assignee comments:<6 created:>='+d21,
+        'is:issue is:open "bounty" in:title no:assignee comments:<6 created:>='+d21,
         "is:issue is:open bounty crypto created:>="+d7,
     ]
 
@@ -167,12 +168,20 @@ class CryptoBountyHunter:
                             rows=immunefi_rows(await fetch(IMMUNEFI,{}))
                         else:
                             pages,query_errors=[],[]
-                            for q in github_queries():
+                            for n,q in enumerate(github_queries()):
+                                if n: await asyncio.sleep(SEARCH_SPACING_SECONDS)  # search API secondary rate limit
                                 url=GITHUB+"?"+urlencode({"q":q,"per_page":100,"sort":"created","order":"desc"})
-                                try: pages.append(await fetch(url,gh_headers))
+                                try:
+                                    page=await fetch(url,gh_headers)
+                                    pages.append(page)
+                                    LOG.info("github query %d: total_count=%s items=%s incomplete=%s",n+1,
+                                             page.get("total_count") if isinstance(page,dict) else None,
+                                             len(page.get("items") or []) if isinstance(page,dict) else None,
+                                             page.get("incomplete_results") if isinstance(page,dict) else None)
                                 except (aiohttp.ClientError,ValueError,TimeoutError,json.JSONDecodeError) as e:
-                                    query_errors.append(type(e).__name__)
-                                    LOG.warning("github query failed (%s): %s",type(e).__name__,q)
+                                    status=getattr(e,"status","")
+                                    query_errors.append("%s%s"%(type(e).__name__,status))
+                                    LOG.warning("github query failed (%s %s): %s",type(e).__name__,status,q)
                             if not pages: raise ValueError("all GitHub queries failed: "+",".join(query_errors))
                             rows=merge_github(pages)
                         save(con,source,rows)

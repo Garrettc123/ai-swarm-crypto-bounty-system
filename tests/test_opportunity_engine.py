@@ -178,6 +178,50 @@ class OpportunityEngineTests(unittest.TestCase):
         self.assertEqual(result["verified_earnings_usd"], 0.0)
 
 
+class SpamRuleTests(unittest.TestCase):
+    """Regression cases taken from the live scan of 2026-12-15."""
+
+    def decide_all(self, rows):
+        return {d["id"]: d for d in e.run({"top": rows}, None, e.Memory(None), set(), now=NOW)["decisions"]}
+
+    def test_aggregator_repo_and_mirrored_titles(self):
+        a = row(4428, "[Bounty $3000] Fix ttnn.linear fused-bias reads", reward=3000, owner="z", repo="bounty-plaza")
+        b2 = row(132, "[Web3] [Bounty $3000] Fix ttnn.linear fused-bias reads", reward=3000, owner="q", repo="relay")
+        ds = self.decide_all([a, b2])
+        self.assertIn("bounty_aggregator_repo", ds[a["id"]]["reasons"])
+        self.assertIn("mirrored_listing", ds[b2["id"]]["reasons"])
+
+    def test_bulk_listing_repo(self):
+        rows = [row(i, "[loaders] Task number %d with details" % i, reward=50, owner="d", repo="tmplpath") for i in range(1, 9)]
+        ds = self.decide_all(rows)
+        self.assertTrue(all(any(r.startswith("bulk_listing_repo") for r in d["reasons"]) for d in ds.values()))
+
+    def test_token_denominated_title_is_non_cash(self):
+        d = self.decide_all([row(16, "[50 JNZ] Telegram bot example", owner="j", repo="sdk")])
+        self.assertIn("non_cash_reward", list(d.values())[0]["reasons"])
+        ok = self.decide_all([row(17, "[150 USDC] Fix parser", reward=150, owner="j", repo="sdk")])
+        self.assertNotIn("non_cash_reward", list(ok.values())[0]["reasons"])
+
+    def test_known_rail_overrides_bulk_rule(self):
+        rows = [row(i, "Algora task %d" % i, body="💎 Bounty via algora /attempt", reward=100, owner="t", repo="circuit")
+                for i in range(1, 9)]
+        ds = self.decide_all(rows)
+        self.assertFalse(any(any(r.startswith("bulk_listing_repo") for r in d["reasons"]) for d in ds.values()))
+
+    def test_security_programs_not_scored_as_coding_tasks(self):
+        imm = {"id": "immunefi:x", "platform": "immunefi", "title": "X", "url": "https://immunefi.com/bug-bounty/x/information/",
+               "reward_max_usd": 100000}
+        result = e.run({"top": [imm]}, None, e.Memory(None), set(), now=NOW)
+        self.assertEqual(result["decisions"], [])
+        self.assertEqual(result["self_audit"]["security_programs_not_scored"], 1)
+
+    def test_low_trust_repo_vetoed_after_repo_stage(self):
+        r = row(40, "[Bounty $200] Fix thing", body="Acceptance criteria", reward=200, owner="n", repo="new")
+        reader = FakeReader(routes("n", "new", 40, repo_payload=healthy_repo(stars=2)))
+        d = e.run({"top": [r]}, reader, e.Memory(None), set(), now=NOW)["decisions"][0]
+        self.assertIn("low_trust_repo(2_stars)", d["reasons"])
+
+
 class SharpenedDiscoveryTests(unittest.TestCase):
     def test_queries_are_date_bounded_and_unassigned(self):
         qs = b.github_queries(datetime(2026, 12, 15).date())

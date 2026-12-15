@@ -10,11 +10,13 @@ It follows the Recursive, Hierarchical, Neuro-Symbolic (RHNS) architecture descr
 |---|---|
 | Perception (multimodal) | Six modalities per listing: **text**, **labels**, **activity** (comments, claim comments such as `/attempt` or `/opire try`, maintainer replies), **linked PRs** (issue timeline), **repo health** (archived, stars, last push) and **payment rail** (Algora, Opire, Drips Wave, Expensify/Upwork, Polar, Gitcoin, IssueHunt, maintainer-posted). |
 | Hierarchical progression | Stage 1 uses only the free search data. Stage 2 reads comments and timeline (2 API calls). Stage 3 reads the repository (1 call). A rule veto at any stage stops progression, so the API budget goes to listings that survived the cheaper stages. |
-| Symbolic rules | Hard vetoes: own repository, noise titles (digests, trackers, boards), non-cash rewards (RTC, points), wallet or fee solicitation, no stated cash reward, blocked labels, an open PR, 4+ claims, already assigned, archived or dormant (>120 days) repository, $5k+ reward on a repo with <50 stars. |
+| Symbolic rules | Hard vetoes: own repository, noise titles (digests, trackers, boards), non-cash rewards (RTC, points), wallet or fee solicitation, no stated cash reward, blocked labels, an open PR, 4+ claims, already assigned, archived or dormant (>120 days) repository, $5k+ reward on a repo with <50 stars, repo with <10 stars and no known rail, repos named like bounty aggregators, repos posting 6+ listings in one scan, titles mirrored across repos, token-denominated rewards such as `[50 JNZ]`. |
 | Sub-symbolic scoring | A bounded weighted score: reward (25%), freshness (20%), low competition (25%), repo health (15%), rail trust (10%), scope clarity (5%). The weights are explicit constants; there is no trained model. |
 | Working memory | `memory/opportunity-memory.sqlite3`, persisted between CI runs through the Actions cache. It flags listings seen for the first time and competition rising since the last run. |
 | Procedural execution | Every non-skip decision carries numbered next actions: read the rules, the rail-specific claim step, then build or verify. |
 | Metacognition | Confidence reflects how many modalities were observed. A strong score with low coverage becomes **NEEDS_HUMAN** instead of **PURSUE_NOW**. A run-level self-audit reports noise ratio, API use, top skip reasons and reflections. |
+
+Security programs from Immunefi are counted but not scored here; they need a real finding and stay in `triage-report.json`.
 
 ## Decisions
 
@@ -26,8 +28,8 @@ It follows the Recursive, Hierarchical, Neuro-Symbolic (RHNS) architecture descr
 ## Discovery
 
 `crypto/bounty_hunter.py` now runs four date-bounded GitHub searches: the Algora `💎 Bounty` label, `label:bounty`,
-`"bounty" "$"` in the title (all unassigned, under 6 comments, created in the last 21 days) and the original crypto
-query limited to the last 7 days. Results are de-duplicated, and the search signals (labels, comment count, assignees,
+`"bounty"` in the title (all unassigned, under 6 comments, created in the last 21 days) and the original crypto
+query limited to the last 7 days. Queries are spaced 7 seconds apart to stay under the search API's secondary rate limit, each logs its match and item counts, results are de-duplicated, and the search signals (labels, comment count, assignees,
 author association, created date and a body excerpt) are kept for the engine.
 
 ## Running it

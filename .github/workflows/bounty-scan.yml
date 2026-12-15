@@ -20,7 +20,7 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -58,9 +58,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: memory/opportunity-memory.sqlite3
-          key: opportunity-memory-${{ github.run_id }}
+          key: opportunity-memory-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: opportunity-memory-
       - name: RHNS opportunity decisions (read-only; proposes actions, never acts)
+        id: rhns
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -70,13 +71,14 @@ jobs:
             --input artifacts/latest-bounties.json \
             --output-dir artifacts/ \
             --memory memory/opportunity-memory.sqlite3 \
-            --budget 150 --max-enrich 40
+            --budget 200 --max-enrich 40 --enrich-seconds 240
       - name: Save opportunity working memory
-        if: always() && github.event_name != 'pull_request'
+        # Only a completed engine run updates memory; a failed run leaves the last good state.
+        if: steps.rhns.outcome == 'success' && github.event_name != 'pull_request'
         uses: actions/cache/save@v4
         with:
           path: memory/opportunity-memory.sqlite3
-          key: opportunity-memory-${{ github.run_id }}
+          key: opportunity-memory-${{ github.run_id }}-${{ github.run_attempt }}
       - name: ZEUS AutoHunt (passive evidence-bound research queue)
         run: |
           python -m unittest discover -s tests -p 'test_autohunt.py' -v

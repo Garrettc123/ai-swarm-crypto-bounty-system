@@ -34,8 +34,10 @@ import json
 import math
 import os
 from pathlib import Path
+import http.client
 import re
 import sqlite3
+import time
 import urllib.error
 import urllib.request
 
@@ -147,24 +149,80 @@ class GitHubReader:
                 if len(raw) > 4_000_000:
                     raise ValueError("response too large")
                 return json.loads(raw)
-        except (urllib.error.URLError, ValueError, TimeoutError) as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            # OSError covers URLError, HTTPError, timeouts and connection resets;
+            # HTTPException covers IncompleteRead and other truncated responses.
             self.errors.append("%s: %s" % (path, type(exc).__name__))
             return None
+
+    def remaining(self) -> int:
+        return max(0, self.budget - self.used)
 
 
 class BudgetExhausted(Exception):
     pass
 
 
+MAX_LIST_PAGES = 3
+
+
+def get_list(reader, path: str, expected: int | None = None):
+    """Fetch a paginated list endpoint. Returns (items, complete); items is None when the
+    first page failed. complete is False when a later page failed or the page cap was hit."""
+    items: list = []
+    sep = "&" if "?" in path else "?"
+    for page in range(1, MAX_LIST_PAGES + 1):
+        try:
+            data = reader.get("%s%sper_page=100&page=%d" % (path, sep, page))
+        except BudgetExhausted:
+            if page == 1:
+                raise
+            return items, False
+        if not isinstance(data, list):
+            return (None, False) if page == 1 else (items, False)
+        items.extend(data)
+        if len(data) < 100 or (expected is not None and len(items) >= expected):
+            return items, True
+    return items, False
+
+
 # ---- Working memory -----------------------------------------------------------------
 
 class Memory:
+    """Listing history across runs. Writes stay in one transaction until commit(), so a run
+    that fails part-way leaves the stored memory exactly as the last complete run left it."""
+
     def __init__(self, path: str | None):
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(path or ":memory:")
         self.con.execute(
             "CREATE TABLE IF NOT EXISTS listing_memory (id TEXT PRIMARY KEY, first_seen TEXT, "
             "last_seen TEXT, last_decision TEXT, last_claims INTEGER, runs INTEGER)")
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(listing_memory)")}
+        if "row_json" not in cols:
+            self.con.execute("ALTER TABLE listing_memory ADD COLUMN row_json TEXT")
         self.con.commit()
+
+    def pending(self, exclude: set, now: datetime, max_age_days: int = 45, limit: int = 15) -> list:
+        """Listings still worth a look (WATCH / NEEDS_HUMAN / PURSUE_NOW) that discovery no longer
+        returns, e.g. because they aged out of the search date window. Newest first."""
+        since = (now - timedelta(days=max_age_days)).isoformat(timespec="seconds")
+        out = []
+        for id_, raw in self.con.execute(
+                "SELECT id,row_json FROM listing_memory WHERE last_decision IN (?,?,?) AND row_json IS NOT NULL "
+                "AND first_seen >= ? ORDER BY last_seen DESC", (WATCH, NEEDS_HUMAN, PURSUE_NOW, since)):
+            if id_ in exclude:
+                continue
+            try:
+                r = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and r.get("id") == id_ and isinstance(r.get("url"), str):
+                out.append(r)
+            if len(out) >= limit:
+                break
+        return out
 
     def recall(self, id_: str):
         row = self.con.execute(
@@ -172,12 +230,17 @@ class Memory:
             (id_,)).fetchone()
         return None if row is None else dict(zip(("first_seen", "last_decision", "last_claims", "runs"), row))
 
-    def remember(self, d: Decision, claims: int | None, at: str):
+    def remember(self, d: Decision, claims: int | None, at: str, row: dict | None = None):
+        row_json = json.dumps(row, ensure_ascii=False)[:20000] if isinstance(row, dict) else None
         self.con.execute(
-            "INSERT INTO listing_memory VALUES (?,?,?,?,?,1) ON CONFLICT(id) DO UPDATE SET "
+            "INSERT INTO listing_memory (id,first_seen,last_seen,last_decision,last_claims,runs,row_json) "
+            "VALUES (?,?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET "
             "last_seen=excluded.last_seen,last_decision=excluded.last_decision,"
-            "last_claims=COALESCE(excluded.last_claims,listing_memory.last_claims),runs=listing_memory.runs+1",
-            (d.id, at, at, d.decision, claims))
+            "last_claims=COALESCE(excluded.last_claims,listing_memory.last_claims),runs=listing_memory.runs+1,"
+            "row_json=COALESCE(excluded.row_json,listing_memory.row_json)",
+            (d.id, at, at, d.decision, claims, row_json))
+
+    def commit(self):
         self.con.commit()
 
     def close(self):
@@ -234,11 +297,16 @@ def perceive_rail(row: dict, extra_text: str = "") -> Perception:
     return Perception("rail", True, {"rail": rail, "posted_by_maintainer": posted_by_maintainer})
 
 
-def perceive_activity(row: dict, comments: list | None, now: datetime) -> Perception:
+def perceive_activity(row: dict, comments: list | None, now: datetime, complete: bool = True) -> Perception:
+    """complete=False means only some comment pages were read: counts are lower bounds, so they
+    can still veto (crowded) but the modality does not count as observed."""
     sig = row.get("signals") or {}
+    assignees = sig.get("assignees")
+    assigned = bool(assignees) if isinstance(assignees, int) else None
     if comments is None:
         count = sig.get("comments")
-        return Perception("activity", False, {"comment_count": count if isinstance(count, int) else None})
+        return Perception("activity", False, {"comment_count": count if isinstance(count, int) else None,
+                                              "assigned": assigned, "state": sig.get("state")})
     claims, maintainer_replies, last_claim = 0, 0, None
     for c in comments:
         body = str((c or {}).get("body") or "")
@@ -247,17 +315,17 @@ def perceive_activity(row: dict, comments: list | None, now: datetime) -> Percep
             last_claim = (c or {}).get("created_at") or last_claim
         if (c or {}).get("author_association") in MAINTAINER:
             maintainer_replies += 1
-    assignees = sig.get("assignees")
-    return Perception("activity", True, {
+    return Perception("activity", complete, {
         "comment_count": len(comments),
         "claims": claims,
         "maintainer_replies": maintainer_replies,
-        "assigned": bool(assignees) if isinstance(assignees, int) else None,
+        "assigned": assigned,
+        "state": sig.get("state"),
         "last_claim_at": last_claim,
     })
 
 
-def perceive_linked_prs(timeline: list | None) -> Perception:
+def perceive_linked_prs(timeline: list | None, complete: bool = True) -> Perception:
     if timeline is None:
         return Perception("linked_prs", False)
     open_prs, merged_or_closed = set(), set()
@@ -269,7 +337,7 @@ def perceive_linked_prs(timeline: list | None) -> Perception:
             continue
         key = issue.get("html_url") or issue.get("number")
         (open_prs if issue.get("state") == "open" else merged_or_closed).add(key)
-    return Perception("linked_prs", True, {"open_prs": len(open_prs), "closed_prs": len(merged_or_closed)})
+    return Perception("linked_prs", complete, {"open_prs": len(open_prs), "closed_prs": len(merged_or_closed)})
 
 
 def perceive_repo(repo: dict | None, now: datetime) -> Perception:
@@ -363,6 +431,8 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
         vetoes.append("open_pr_exists(%d)" % prs["open_prs"])
     if (act.get("claims") or 0) >= 4:
         vetoes.append("crowded(%d_claims)" % act["claims"])
+    if act.get("state") == "closed":
+        vetoes.append("issue_closed")
     if act.get("assigned"):
         vetoes.append("already_assigned")
     if repo.get("archived"):
@@ -378,13 +448,14 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
 
 
 def plan_actions(decision: str, row: dict, p: dict) -> list:
-    url = row.get("url")
+    url = row.get("url") if ISSUE_URL.fullmatch(str(row.get("url") or "")) else "the listing page"
     rail = p["rail"].signals.get("rail")
     if decision == SKIP:
         return []
     actions = ["Read the issue, CONTRIBUTING and any bounty/AI-use rules at %s before doing anything" % url]
     claim = {
-        "algora": "If rules allow, comment `/attempt #<issue>` yourself, then open a PR that references the issue",
+        "algora": ("If rules allow, comment `/attempt #<issue number>` yourself (Algora's syntax), then open a PR "
+                   "whose body includes `/claim #<issue number>`"),
         "opire": "If rules allow, comment `/opire try` yourself; payment releases on merge",
         "drips_wave": "Apply for the issue in the Drips Wave app and wait for maintainer assignment before coding",
         "expensify_upwork": "Submit a proposal in the issue using Expensify's template; payment is via Upwork",
@@ -431,7 +502,7 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
         reasons.append("competition rising (%d -> %d claims since last run)" % (memory_rec["last_claims"], claims))
         if decision == PURSUE_NOW:
             decision = NEEDS_HUMAN
-    first_seen = memory_rec["first_seen"] if memory_rec else None
+    first_seen = memory_rec["first_seen"] if memory_rec else now.isoformat(timespec="seconds")
     return Decision(
         id=row["id"], url=row["url"], title=str(row.get("title") or "")[:200], decision=decision,
         score=score, confidence=confidence, reasons=reasons, actions=plan_actions(decision, row, p),
@@ -445,8 +516,9 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
 
 def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: set, memory_rec=None,
              population: dict | None = None) -> Decision:
-    """Stage 1: text/labels/rail (free). Stage 2: activity + linked PRs (2 calls).
-    Stage 3: repository health (1 call). A symbolic veto stops progression early."""
+    """Stage 1: text/labels/rail (free). Stage 2: current issue state, then activity, then
+    linked PRs (3+ calls; long lists are paginated). Stage 3: repository health (1 call).
+    A symbolic veto stops progression early."""
     p = {m: Perception(m, False) for m in MODALITIES}
     p["text"], p["labels"], p["rail"] = perceive_text(row), perceive_labels(row), perceive_rail(row)
     p["activity"] = perceive_activity(row, None, now)
@@ -457,25 +529,71 @@ def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: 
     if not m:
         return decide(row, p, now, own_owners, stage, memory_rec, population)
     owner, repo, number = m.groups()
+    if reader.remaining() < STAGE2_CALLS:
+        # Not enough budget for a coherent stage 2: decide from stage 1 instead of half-observing.
+        return decide(row, p, now, own_owners, stage, memory_rec, population)
+    base = "/repos/%s/%s" % (owner, repo)
     try:
-        comments = reader.get("/repos/%s/%s/issues/%s/comments?per_page=100" % (owner, repo, number))
-        timeline = reader.get("/repos/%s/%s/issues/%s/timeline?per_page=100" % (owner, repo, number))
+        # Each response is applied to its modality as soon as it arrives, so a budget stop
+        # part-way keeps everything already observed.
+        issue = reader.get("%s/issues/%s" % (base, number))
+        if isinstance(issue, dict):
+            row = refresh_row(row, issue)
+            p["text"], p["labels"], p["rail"] = perceive_text(row), perceive_labels(row), perceive_rail(row)
+            p["activity"] = perceive_activity(row, None, now)
         stage = 2
-        p["activity"] = perceive_activity(row, comments if isinstance(comments, list) else None, now)
-        p["linked_prs"] = perceive_linked_prs(timeline if isinstance(timeline, list) else None)
-        extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments or [] if isinstance(comments, list))
-        p["rail"] = perceive_rail(row, extra)
         if symbolic_vetoes(p, row, own_owners, population):
             return decide(row, p, now, own_owners, stage, memory_rec, population)
-        p["repo"] = perceive_repo(reader.get("/repos/%s/%s" % (owner, repo)), now)
+        count = (row.get("signals") or {}).get("comments")
+        comments, complete = get_list(reader, "%s/issues/%s/comments" % (base, number),
+                                      count if isinstance(count, int) else None)
+        if comments is not None:
+            p["activity"] = perceive_activity(row, comments, now, complete)
+            extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments)
+            p["rail"] = perceive_rail(row, extra)
+        if symbolic_vetoes(p, row, own_owners, population):
+            return decide(row, p, now, own_owners, stage, memory_rec, population)
+        timeline, complete = get_list(reader, "%s/issues/%s/timeline" % (base, number))
+        if timeline is not None:
+            p["linked_prs"] = perceive_linked_prs(timeline, complete)
+        if symbolic_vetoes(p, row, own_owners, population):
+            return decide(row, p, now, own_owners, stage, memory_rec, population)
+        p["repo"] = perceive_repo(reader.get(base), now)
         stage = 3
     except BudgetExhausted:
         pass
     return decide(row, p, now, own_owners, stage, memory_rec, population)
 
 
+STAGE2_CALLS = 3  # issue refresh + first page of comments + first page of timeline
+
+
+def refresh_row(row: dict, issue: dict) -> dict:
+    """Overlay the issue's current state (fetched now) on the search-time snapshot."""
+    sig = dict(row.get("signals") or {})
+    if isinstance(issue.get("assignees"), list):
+        sig["assignees"] = len(issue["assignees"])
+    elif "assignee" in issue:
+        sig["assignees"] = 1 if issue.get("assignee") else 0
+    if isinstance(issue.get("labels"), list):
+        sig["labels"] = [str((x or {}).get("name") if isinstance(x, dict) else x) for x in issue["labels"]]
+    if isinstance(issue.get("comments"), int):
+        sig["comments"] = issue["comments"]
+    if isinstance(issue.get("state"), str):
+        sig["state"] = issue["state"]
+    if isinstance(issue.get("author_association"), str):
+        sig["author_association"] = issue["author_association"]
+    if not sig.get("body_excerpt") and isinstance(issue.get("body"), str):
+        sig["body_excerpt"] = issue["body"][:1500]
+    out = dict(row)
+    out["signals"] = sig
+    if isinstance(issue.get("title"), str) and issue["title"]:
+        out["title"] = issue["title"]
+    return out
+
+
 def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set, now: datetime | None = None,
-        max_enrich: int = 40) -> dict:
+        max_enrich: int = 40, enrich_seconds: float | None = None) -> dict:
     if not isinstance(scan, dict) or not isinstance(scan.get("top"), list):
         raise ValueError("scan JSON must contain a top array")
     now = now or datetime.now(timezone.utc)
@@ -484,19 +602,28 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     # Coding bounties only; security programs (Immunefi) need a real finding and stay in triage-report.json.
     rows = [r for r in all_rows if r.get("platform") == "github"]
     population = population_signals(rows)
+    # Recursion over memory: listings still pending from earlier runs that discovery no longer
+    # returns (they aged out of the search window) are re-evaluated instead of forgotten.
+    rechecks = memory.pending({r["id"] for r in rows}, now)
+    rows = rows + rechecks
     # Spend enrichment budget on the most promising listings first (stage-1 score).
     pre = []
     for r in rows:
         d = evaluate(r, None, now, own_owners, memory.recall(r["id"]), population)
         pre.append((d, r))
     pre.sort(key=lambda dr: (dr[0].decision == SKIP, -dr[0].score))
-    decisions, enriched = [], 0
+    decisions, enriched, deadline_hit = [], 0, False
+    deadline = None if enrich_seconds is None else time.monotonic() + enrich_seconds
     for d, r in pre:
         if d.decision != SKIP and reader is not None and r.get("platform") == "github" and enriched < max_enrich:
-            enriched += 1
-            d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]), population)
-        memory.remember(d, d.modalities["activity"].get("claims"), at)
+            if deadline is not None and time.monotonic() >= deadline:
+                deadline_hit = True
+            else:
+                enriched += 1
+                d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]), population)
+        memory.remember(d, d.modalities["activity"].get("claims"), at, r)
         decisions.append(d)
+    memory.commit()
     decisions.sort(key=lambda d: (DECISION_ORDER[d.decision], -d.score))
     counts = {k: sum(d.decision == k for d in decisions) for k in DECISION_ORDER}
     skip_reasons = {}
@@ -509,12 +636,15 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         "listings_in": len(rows),
         "security_programs_not_scored": len(all_rows) - len(rows),
         "enriched_with_api": enriched,
+        "rechecked_from_memory": len(rechecks),
+        "enrichment_stopped_by_deadline": deadline_hit,
         "api_requests_used": reader.used if reader else 0,
         "api_errors": (reader.errors[:10] if reader else []),
         "noise_ratio": round(counts[SKIP] / len(rows), 3) if rows else 0.0,
         "mean_confidence_actionable": round(sum(d.confidence for d in actionable) / len(actionable), 3) if actionable else None,
         "skip_reasons": dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])),
-        "reflection": _reflect(counts, rows, reader, enriched),
+        "reflection": _reflect(counts, rows, reader, enriched) + (
+            ["Enrichment deadline reached; remaining listings were decided from stage 1 only."] if deadline_hit else []),
     }
     return {
         "generated_at": at,
@@ -541,15 +671,22 @@ def _reflect(counts, rows, reader, enriched):
         notes.append("Over 90% of listings were noise: discovery queries should be narrowed further.")
     if counts[PURSUE_NOW] == 0:
         notes.append("Nothing cleared every gate this run; that is the expected common case in a saturated market.")
-    if reader is not None and reader.used >= reader.budget:
+    if reader is not None and reader.remaining() < STAGE2_CALLS:
         notes.append("API budget exhausted after %d enrichments; raise --budget to see more." % enriched)
     return notes
 
 
 # ---- Reporting ------------------------------------------------------------------------
 
+_MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~&])")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
+
+
 def _cell(v):
-    return str(v or "").replace("|", "\\|").replace("\n", " ").replace("[", "\\[").replace("]", "\\]")[:120]
+    """Untrusted text (issue titles, reasons) -> inert Markdown: truncate first so an escape is
+    never split, then escape every Markdown metacharacter, backslash included."""
+    text = _CONTROL.sub(" ", str(v or ""))[:120]
+    return _MD_SPECIAL.sub(r"\\\1", text)
 
 
 def markdown(result: dict) -> str:
@@ -565,7 +702,10 @@ def markdown(result: dict) -> str:
         lines += ["## " + heading, ""]
         for d in rows:
             reward = "?" if d["reward_usd"] is None else "${:,.0f}".format(d["reward_usd"])
-            lines.append("### [%s](%s)" % (_cell(d["title"]), d["url"]))
+            if ISSUE_URL.fullmatch(str(d["url"] or "")):
+                lines.append("### [%s](%s)" % (_cell(d["title"]), d["url"]))
+            else:
+                lines.append("### " + _cell(d["title"]))
             lines.append("Reward %s · score %.2f · confidence %.2f · rail %s%s" % (
                 reward, d["score"], d["confidence"], d["rail"] or "unknown", " · **new**" if d["fresh"] else ""))
             lines += ["", "Why: " + "; ".join(_cell(r) for r in d["reasons"]), "", "Next actions:"]
@@ -586,6 +726,8 @@ def main(argv=None):
     ap.add_argument("--memory", help="SQLite working-memory path (persist between runs)")
     ap.add_argument("--budget", type=int, default=150, help="max GitHub API requests")
     ap.add_argument("--max-enrich", type=int, default=40)
+    ap.add_argument("--enrich-seconds", type=float, default=240.0,
+                    help="stop API enrichment after this many seconds; the rest is decided from stage 1")
     ap.add_argument("--offline", action="store_true", help="text/labels only, no API calls")
     ap.add_argument("--own-owner", action="append", default=[], help="GitHub owner(s) to exclude (your own repos)")
     args = ap.parse_args(argv)
@@ -597,7 +739,7 @@ def main(argv=None):
         owners.add(os.environ["GITHUB_REPOSITORY_OWNER"].lower())
     memory = Memory(args.memory)
     try:
-        result = run(scan, reader, memory, owners, max_enrich=args.max_enrich)
+        result = run(scan, reader, memory, owners, max_enrich=args.max_enrich, enrich_seconds=args.enrich_seconds)
     finally:
         memory.close()
     out = Path(args.output_dir)

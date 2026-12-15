@@ -15,6 +15,8 @@ import aiohttp
 IMMUNEFI="https://immunefi.com/public-api/bounties.json"
 GITHUB="https://api.github.com/search/issues"
 SEARCH_SPACING_SECONDS=7
+SEARCH_MAX_PAGES=3          # 300 results per query; beyond that the scan reports truncation
+MAX_RETRY_AFTER_SECONDS=120 # honour Retry-After in full up to this; longer waits give up on the query
 LOG=logging.getLogger("bounty_hunter")
 
 def now():
@@ -103,8 +105,16 @@ def github_queries(today=None):
         'is:issue is:open "algora.io" in:comments no:assignee comments:<8 created:>='+d21,
         "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
         'is:issue is:open "bounty" in:title no:assignee comments:<6 created:>='+d21,
-        "is:issue is:open bounty crypto created:>="+d7,
+        "is:issue is:open bounty crypto no:assignee comments:<6 created:>="+d7,
     ]
+
+def retry_wait(retry_after,attempt):
+    """Seconds to wait before retrying a rate-limited search, or None to give up.
+    A numeric Retry-After is honoured in full; one longer than the job can afford ends the query."""
+    if retry_after is not None and str(retry_after).strip().isdigit():
+        wait=int(str(retry_after).strip())
+        return wait if wait<=MAX_RETRY_AFTER_SECONDS else None
+    return 30*(attempt+1)
 
 def merge_github(pages):
     """Merge several search responses, de-duplicating by issue URL."""
@@ -147,6 +157,7 @@ class CryptoBountyHunter:
         con=database(self.db_path)
         found=[]
         failures=[]
+        partial=[]  # a source answered, but not completely: reported, never silently dropped
         timeout=aiohttp.ClientTimeout(total=45)
         headers={"User-Agent":"Garcar-Bounty-Discovery/1.0"}
         try:
@@ -159,8 +170,10 @@ class CryptoBountyHunter:
                             page=await fetch(url,headers2)
                         except aiohttp.ClientResponseError as e:
                             if e.status in (403,429) and attempt<2:
-                                retry=(e.headers or {}).get("Retry-After") if hasattr(e,"headers") else None
-                                await asyncio.sleep(min(90,int(retry)) if retry and str(retry).isdigit() else 30*(attempt+1))
+                                retry=(getattr(e,"headers",None) or {}).get("Retry-After")
+                                wait=retry_wait(retry,attempt)
+                                if wait is None: raise  # GitHub asked for a longer pause than this job can wait
+                                await asyncio.sleep(wait)
                                 continue
                             raise
                         if headers2 and isinstance(page,dict) and page.get("total_count") and not page.get("items"):
@@ -187,21 +200,34 @@ class CryptoBountyHunter:
                         if source=="immunefi":
                             rows=immunefi_rows(await fetch(IMMUNEFI,{}))
                         else:
-                            pages,query_errors=[],[]
+                            pages,query_errors,calls=[],[],0
                             for n,q in enumerate(github_queries()):
-                                if n: await asyncio.sleep(SEARCH_SPACING_SECONDS)  # search API secondary rate limit
-                                url=GITHUB+"?"+urlencode({"q":q,"per_page":100,"sort":"created","order":"desc"})
-                                try:
-                                    page=await fetch_search(url,gh_headers)
+                                fetched,total=0,None
+                                for page_no in range(1,SEARCH_MAX_PAGES+1):
+                                    if calls: await asyncio.sleep(SEARCH_SPACING_SECONDS)  # search API secondary rate limit
+                                    calls+=1
+                                    url=GITHUB+"?"+urlencode({"q":q,"per_page":100,"page":page_no,"sort":"created","order":"desc"})
+                                    try:
+                                        page=await fetch_search(url,gh_headers)
+                                    except (aiohttp.ClientError,ValueError,TimeoutError,json.JSONDecodeError) as e:
+                                        status=getattr(e,"status","")
+                                        query_errors.append("%s%s"%(type(e).__name__,status))
+                                        partial.append("github: query %d page %d failed (%s%s)"%(n+1,page_no,type(e).__name__,status))
+                                        LOG.warning("github query failed (%s %s): %s",type(e).__name__,status,q)
+                                        break
+                                    if not isinstance(page,dict): break
                                     pages.append(page)
-                                    LOG.info("github query %d: total_count=%s items=%s incomplete=%s",n+1,
-                                             page.get("total_count") if isinstance(page,dict) else None,
-                                             len(page.get("items") or []) if isinstance(page,dict) else None,
-                                             page.get("incomplete_results") if isinstance(page,dict) else None)
-                                except (aiohttp.ClientError,ValueError,TimeoutError,json.JSONDecodeError) as e:
-                                    status=getattr(e,"status","")
-                                    query_errors.append("%s%s"%(type(e).__name__,status))
-                                    LOG.warning("github query failed (%s %s): %s",type(e).__name__,status,q)
+                                    items=page.get("items") or []
+                                    fetched+=len(items)
+                                    total=page.get("total_count")
+                                    LOG.info("github query %d page %d: total_count=%s items=%s incomplete=%s",n+1,page_no,
+                                             total,len(items),page.get("incomplete_results"))
+                                    if page.get("incomplete_results") is True:
+                                        partial.append("github: query %d page %d reported incomplete_results"%(n+1,page_no))
+                                    if len(items)<100 or not isinstance(total,int) or fetched>=total: break
+                                else:
+                                    if isinstance(total,int) and fetched<total:
+                                        partial.append("github: query %d truncated at %d of %d results"%(n+1,fetched,total))
                             if not pages: raise ValueError("all GitHub queries failed: "+",".join(query_errors))
                             rows=merge_github(pages)
                         save(con,source,rows)
@@ -217,7 +243,7 @@ class CryptoBountyHunter:
             con.close()
         self.active_bounties={r["id"]:r for r in found}
         if len(failures)==2: raise RuntimeError("Both live sources failed: "+"; ".join(failures))
-        return {"scanned_at":now(),"discovered":len(found),"source_errors":failures,
+        return {"scanned_at":now(),"discovered":len(found),"source_errors":failures+partial,
             "top":sorted(found,key=lambda r:r["reward_max_usd"] or 0,reverse=True)}
 
     async def evaluate_bounty_profitability(self,bounty):

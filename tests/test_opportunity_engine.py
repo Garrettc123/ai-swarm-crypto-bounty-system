@@ -43,19 +43,27 @@ class FakeReader:
         if self.used >= self.budget:
             raise e.BudgetExhausted(path)
         self.used += 1
-        for prefix, payload in self.routes.items():
-            if path.startswith(prefix):
-                return payload
-        return None
+        self.paths = getattr(self, "paths", []) + [path]
+        route, _, query = path.partition("?")
+        payload = self.routes.get(route)
+        if isinstance(payload, list):  # serve list endpoints a page at a time
+            page = int(dict(kv.split("=") for kv in query.split("&") if "=" in kv).get("page", 1))
+            return payload[(page - 1) * 100:page * 100]
+        return payload
+
+    def remaining(self):
+        return max(0, self.budget - self.used)
 
 
 def healthy_repo(stars=900, pushed=1):
     return {"archived": False, "stargazers_count": stars, "pushed_at": iso(pushed), "fork": False}
 
 
-def routes(owner, repo, n, comments=(), timeline=(), repo_payload=None):
+def routes(owner, repo, n, comments=(), timeline=(), repo_payload=None, issue=None):
     base = "/repos/%s/%s" % (owner, repo)
-    return {base + "/issues/%d/comments" % n: list(comments),
+    return {base + "/issues/%d" % n: issue if issue is not None else {"state": "open", "assignees": [],
+                                                                      "comments": len(comments)},
+            base + "/issues/%d/comments" % n: list(comments),
             base + "/issues/%d/timeline" % n: list(timeline),
             base: repo_payload if repo_payload is not None else healthy_repo()}
 
@@ -169,9 +177,9 @@ class OpportunityEngineTests(unittest.TestCase):
         all_routes = {}
         for i in range(5):
             all_routes.update(routes("acme", "lib", 20 + i))
-        reader = FakeReader(all_routes, budget=4)
+        reader = FakeReader(all_routes, budget=6)
         result = self.run_engine(rows, reader)
-        self.assertEqual(reader.used, 4)
+        self.assertEqual(reader.used, 4, "second listing needs 3 calls for stage 2; only 2 remain, so none are spent")
         self.assertEqual(len(result["decisions"]), 5)
         self.assertTrue(any("budget exhausted" in n for n in result["self_audit"]["reflection"]))
 
@@ -183,6 +191,127 @@ class OpportunityEngineTests(unittest.TestCase):
         self.assertIn("\\|", md)
         self.assertIn("Self-audit", md)
         self.assertEqual(result["verified_earnings_usd"], 0.0)
+
+
+class ReviewFindingTests(unittest.TestCase):
+    """Regressions for the PR #22 review findings."""
+
+    def run_engine(self, rows, reader, memory=None, **kw):
+        return e.run({"scanned_at": iso(0), "top": rows}, reader, memory or e.Memory(None), set(), now=NOW, **kw)
+
+    def test_backslash_cannot_forge_markdown_link(self):
+        evil = "x\\](https://evil.example)[y"
+        r = row(50, "[Bounty $300] " + evil, body="Acceptance criteria", reward=300)
+        md = e.markdown(self.run_engine([r], FakeReader(routes("acme", "lib", 50))))
+        self.assertNotIn("](https://evil.example)", md)
+        self.assertIn("\\\\\\]\\(https://evil", md)
+        cell = e._cell("a" * 119 + "\\]")
+        self.assertFalse(cell.endswith("\\") and not cell.endswith("\\\\"), cell)
+
+    def test_untrusted_url_is_not_linked(self):
+        r = row(51, "[Bounty $300] Fix", reward=300)
+        result = self.run_engine([r], None)
+        result["decisions"][0]["url"] = "javascript:alert(1)"
+        self.assertNotIn("(javascript:", e.markdown(result))
+
+    def test_assigned_signal_kept_without_comments(self):
+        r = row(52, "[Bounty $300] Fix", reward=300)
+        r["signals"]["assignees"] = 1
+        d = self.run_engine([r], None)["decisions"][0]
+        self.assertIn("already_assigned", d["reasons"])
+
+    def test_issue_refresh_vetoes_newly_assigned_or_closed(self):
+        a = row(53, "[Bounty $300] Fix a", body="Acceptance criteria", reward=300)
+        c = row(54, "[Bounty $300] Fix c", body="Acceptance criteria", reward=300)
+        reader = FakeReader({**routes("acme", "lib", 53, issue={"state": "open", "assignees": [{"login": "z"}]}),
+                             **routes("acme", "lib", 54, issue={"state": "closed", "assignees": []})})
+        ds = {d["id"]: d for d in self.run_engine([a, c], reader)["decisions"]}
+        self.assertIn("already_assigned", ds[a["id"]]["reasons"])
+        self.assertIn("issue_closed", ds[c["id"]]["reasons"])
+        self.assertTrue(all(d["stage_reached"] == 2 for d in ds.values()))
+        self.assertFalse(any("/comments" in p for p in reader.paths), "veto on refresh must stop progression")
+
+    def test_comments_are_paginated(self):
+        noise = [{"body": "+1", "author_association": "NONE"} for _ in range(100)]
+        r = row(55, "[Bounty $300] Fix", body="Acceptance criteria", reward=300)
+        reader = FakeReader(routes("acme", "lib", 55, comments=noise + [claim(i) for i in range(5)]))
+        d = self.run_engine([r], reader)["decisions"][0]
+        self.assertIn("crowded(5_claims)", d["reasons"])
+
+    def test_budget_stop_keeps_already_fetched_comments(self):
+        page1 = [claim(i) for i in range(5)] + [{"body": "+1"} for _ in range(95)]
+        r = row(56, "[Bounty $300] Fix", body="Acceptance criteria", reward=300)
+        more = [{"body": "+1"} for _ in range(101)]  # pages 2-3; budget runs out before page 3
+        reader = FakeReader(routes("acme", "lib", 56, comments=page1 + more), budget=3)
+        d = self.run_engine([r], reader)["decisions"][0]
+        self.assertEqual(reader.used, 3)
+        self.assertIn("crowded(5_claims)", d["reasons"])
+        self.assertFalse(d["modalities"]["activity"]["observed"], "a partial comment list is not full coverage")
+
+    def test_first_report_has_first_seen(self):
+        d = self.run_engine([row(57, "[Bounty $300] Fix", reward=300)], None)["decisions"][0]
+        self.assertEqual(d["first_seen"], NOW.isoformat(timespec="seconds"))
+
+    def test_memory_creates_parent_and_rolls_back_failed_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "new" / "dir" / "mem.sqlite3")
+            m = e.Memory(path)
+            r = row(58, "[Bounty $300] Fix", reward=300)
+            m.remember(e.evaluate(r, None, NOW, set()), None, NOW.isoformat(), r)
+            m.close()  # no commit: the run failed
+            self.assertIsNone(e.Memory(path).recall(r["id"]))
+
+    def test_watch_items_are_rechecked_after_leaving_discovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "mem.sqlite3")
+            r = row(59, "[Bounty $300] Fix", body="Acceptance criteria", reward=300)
+            m1 = e.Memory(path)
+            first = self.run_engine([r], None, m1)
+            m1.close()
+            self.assertNotEqual(first["decisions"][0]["decision"], e.SKIP)
+            m2 = e.Memory(path)
+            reader = FakeReader(routes("acme", "lib", 59, issue={"state": "closed", "assignees": []}))
+            second = self.run_engine([], reader, m2)
+            m2.close()
+            self.assertEqual(second["self_audit"]["rechecked_from_memory"], 1)
+            self.assertIn("issue_closed", second["decisions"][0]["reasons"])
+
+    def test_enrichment_deadline(self):
+        rows = [row(60 + i, "[Bounty $300] Fix %d" % i, body="Acceptance criteria", reward=300) for i in range(3)]
+        reader = FakeReader({})
+        result = self.run_engine(rows, reader, enrich_seconds=0)
+        self.assertEqual(reader.used, 0)
+        self.assertTrue(result["self_audit"]["enrichment_stopped_by_deadline"])
+
+    def test_transient_read_errors_are_contained(self):
+        import http.client
+        reader = e.GitHubReader(None, budget=2)
+        for exc in (http.client.IncompleteRead(b""), ConnectionResetError()):
+            def boom(*a, _exc=exc, **k):
+                raise _exc
+            orig = e.urllib.request.urlopen
+            e.urllib.request.urlopen = boom
+            try:
+                self.assertIsNone(reader.get("/x"))
+            finally:
+                e.urllib.request.urlopen = orig
+        self.assertEqual(len(reader.errors), 2)
+
+    def test_algora_action_uses_algora_syntax(self):
+        r = row(61, "[Bounty $300] Fix", body="Acceptance criteria /attempt algora", reward=300)
+        d = self.run_engine([r], FakeReader(routes("acme", "lib", 61)))["decisions"][0]
+        self.assertTrue(any("`/attempt #<issue number>`" in a and "`/claim #<issue number>`" in a for a in d["actions"]))
+
+
+class ScannerReviewTests(unittest.TestCase):
+    def test_retry_after_is_honoured_in_full_or_given_up(self):
+        self.assertEqual(b.retry_wait("100", 0), 100)
+        self.assertIsNone(b.retry_wait(str(b.MAX_RETRY_AFTER_SECONDS + 1), 0))
+        self.assertEqual(b.retry_wait(None, 1), 60)
+
+    def test_all_queries_filter_assigned_and_busy_issues(self):
+        qs = b.github_queries(datetime(2026, 12, 15).date())
+        self.assertTrue(all("no:assignee" in q and "comments:<" in q for q in qs))
 
 
 class SpamRuleTests(unittest.TestCase):

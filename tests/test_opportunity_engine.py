@@ -313,6 +313,33 @@ class CodeRabbitReviewTests(unittest.TestCase):
         token = row(81, "[BOUNTY: 5 RTC] Post RustChain")
         self.assertIn("non_cash_reward", self.run_engine([token], None)["decisions"][0]["reasons"])
 
+    def test_task_word_with_cash_only_in_comment_reaches_stage_two(self):
+        r = row(85, "Fix NFT metadata parser", labels=("bounty",))
+        bot = {"body": "💎 $300 bounty via algora.io", "author_association": "NONE"}
+        d = self.run_engine([r], FakeReader(routes("acme", "lib", 85, comments=[bot])))["decisions"][0]
+        self.assertNotIn("non_cash_reward", d["reasons"])
+        self.assertGreaterEqual(d["stage_reached"], 2)
+
+    def test_low_score_comment_discovered_listing_is_enriched(self):
+        r = row(86, "Crash when exporting large files", labels=(), created=20, comments=2, assoc="NONE")
+        r["signals"]["discovered_by"] = ["algora_comments"]
+        pre = self.run_engine([r], None)["decisions"][0]
+        self.assertEqual(pre["decision"], e.SKIP)
+        self.assertTrue(pre["reasons"][0].startswith("score "), pre["reasons"])
+        reader = FakeReader(routes("acme", "lib", 86, comments=[{"body": "💎 $250 bounty algora.io", "author_association": "NONE"}]))
+        d = self.run_engine([r], reader)["decisions"][0]
+        self.assertGreaterEqual(d["stage_reached"], 2)
+        self.assertEqual(d["rail"], "algora")
+
+    def test_full_page_is_followed_even_with_stale_count(self):
+        r = row(87, "[Bounty $300] Fix", body="Acceptance criteria", reward=300)
+        noise = [{"body": "+1"} for _ in range(100)]
+        rt = routes("acme", "lib", 87, comments=noise + [claim(i) for i in range(5)],
+                    issue={"state": "open", "assignees": []})  # refresh gives no comment count
+        r["signals"]["comments"] = 100  # stale search-time count
+        d = self.run_engine([r], FakeReader(rt))["decisions"][0]
+        self.assertIn("crowded(5_claims)", d["reasons"])
+
     def test_unverified_gate_blocks_pursue_now(self):
         r = row(82, "[Bounty $300] Fix crash", body="Acceptance criteria", reward=300)
         rt = routes("acme", "lib", 82)

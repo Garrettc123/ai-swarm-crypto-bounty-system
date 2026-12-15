@@ -56,7 +56,8 @@ NOISE_TITLE = re.compile(
     r"每日|自动更新|信息流|pulse|scout|scanner|coordination|candidate events|availability of open bounties)",
     re.I,
 )
-NON_CASH_REWARD = re.compile(r"\b(\d+\s*)?(RTC|MRG|points?|xp|karma|nft)\b(?!\s*usd)", re.I)
+# A non-cash reward needs an amount ("5 RTC", "100 points"); a bare task word ("Fix NFT parser") is not one.
+NON_CASH_REWARD = re.compile(r"\b\d[\d,.]*\s*(RTC|MRG|points?|xp|karma|nfts?)\b(?!\s*usd)", re.I)
 CASH_REWARD = re.compile(r"(\$\s?\d|\d\s?(usd|usdc|usdt|eur|€|£)|\bsats?\b|\bbtc\b|¥\s?\d)", re.I)
 CLAIM_COMMENT = re.compile(
     r"(^\s*/attempt\b|/opire\s+try|^\s*/claim\b|i\s+would\s+like\s+to\s+(work|reserve|take|claim)|"
@@ -188,7 +189,8 @@ def get_list(reader, path: str, expected: int | None = None):
         if not isinstance(data, list):
             return (None, False) if page == 1 else (items, False)
         items.extend(data)
-        if len(data) < 100 or (expected is not None and len(items) >= expected):
+        # Only a short page proves the end: a count from the search snapshot can be stale.
+        if len(data) < 100:
             return items, True
     return items, False
 
@@ -652,11 +654,21 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     for r in rows:
         d = evaluate(r, None, now, own_owners, memory.recall(r["id"]), population)
         pre.append((d, r))
-    pre.sort(key=lambda dr: (dr[0].decision == SKIP, -dr[0].score))
+    pre.sort(key=lambda dr: (dr[0].decision == SKIP and not dr[0].modalities["text"].get("awaits_comment_evidence"),
+                             -dr[0].score))
     decisions, enriched, deadline_hit = [], 0, False
+
+    def worth_enriching(d, r):
+        if d.decision != SKIP:
+            return True
+        # Found via a bounty bot's comment: a low stage-1 score may only mean the evidence
+        # (amount, rail) is in the comments, so read them unless a symbolic rule already vetoed.
+        awaiting = d.modalities["text"].get("awaits_comment_evidence")
+        return bool(awaiting) and bool(d.reasons) and d.reasons[0].startswith("score ")
+
     deadline = None if enrich_seconds is None else time.monotonic() + enrich_seconds
     for d, r in pre:
-        if d.decision != SKIP and reader is not None and r.get("platform") == "github" and enriched < max_enrich:
+        if worth_enriching(d, r) and reader is not None and r.get("platform") == "github" and enriched < max_enrich:
             if deadline is not None and time.monotonic() >= deadline:
                 deadline_hit = True
             else:

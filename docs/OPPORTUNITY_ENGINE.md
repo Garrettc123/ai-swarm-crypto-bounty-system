@@ -27,7 +27,7 @@ Security programs from Immunefi are counted but not scored here; they need a rea
 
 ## Discovery
 
-`crypto/bounty_hunter.py` now runs four date-bounded GitHub searches: the Algora `💎 Bounty` label, `label:bounty`,
+`crypto/bounty_hunter.py` now runs four date-bounded GitHub searches: Algora bounties (via the `algora.io` bot comment, because the `💎 Bounty` label matches in search but returns no items), `label:bounty`,
 `"bounty"` in the title (all unassigned, under 6 comments, created in the last 21 days) and the original crypto
 query limited to the last 7 days. Queries are spaced 7 seconds apart to stay under the search API's secondary rate limit, each logs its match and item counts, results are de-duplicated, and the search signals (labels, comment count, assignees,
 author association, created date and a body excerpt) are kept for the engine.

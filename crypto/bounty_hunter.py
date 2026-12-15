@@ -99,7 +99,8 @@ def github_queries(today=None):
     d7=(today-timedelta(days=7)).isoformat()
     d21=(today-timedelta(days=21)).isoformat()
     return [
-        'is:issue is:open label:"\U0001F48E Bounty" no:assignee comments:<6 created:>='+d21,
+        # Algora's bot comments on every bounty; its emoji label matches in search but returns no items.
+        'is:issue is:open "algora.io" in:comments no:assignee comments:<8 created:>='+d21,
         "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
         'is:issue is:open "bounty" in:title no:assignee comments:<6 created:>='+d21,
         "is:issue is:open bounty crypto created:>="+d7,

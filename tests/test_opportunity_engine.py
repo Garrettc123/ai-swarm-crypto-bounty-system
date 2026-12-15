@@ -234,7 +234,7 @@ class SharpenedDiscoveryTests(unittest.TestCase):
         qs = b.github_queries(datetime(2026, 12, 15).date())
         self.assertEqual(len(qs), 4)
         self.assertTrue(all("created:>=" in q for q in qs))
-        self.assertTrue(any("\U0001F48E Bounty" in q for q in qs))
+        self.assertTrue(any('"algora.io" in:comments' in q for q in qs))
         self.assertTrue(sum("no:assignee" in q for q in qs) >= 3)
 
     def test_merge_dedupes_and_carries_signals(self):

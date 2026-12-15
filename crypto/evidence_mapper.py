@@ -10,6 +10,7 @@ import argparse
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -128,7 +129,19 @@ class CompetitionNotOpen(ValueError):
     """
 
 
+KNOWN_WINDOWS = {"open", "closed", "not_started"}
+
+
+def competition_window(manifest: dict, at: datetime | None = None) -> str:
+    now = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    start = datetime.fromisoformat(manifest["start_utc"].replace("Z", "+00:00"))
+    end = datetime.fromisoformat(manifest["end_utc"].replace("Z", "+00:00"))
+    return "not_started" if now < start else "closed" if now >= end else "open"
+
+
 def verify_autohunt_queue(queue: dict, review: dict, policy: dict) -> None:
+    """Fail closed on any integrity problem; raise CompetitionNotOpen only for
+    a queue that passes every check and is validly non-open."""
     receipt = queue.get("receipt_sha256")
     if not isinstance(receipt, str) or not HEX64.fullmatch(receipt):
         raise ValueError("Missing queue integrity receipt")
@@ -138,8 +151,6 @@ def verify_autohunt_queue(queue: dict, review: dict, policy: dict) -> None:
         raise ValueError("Unknown queue schema/organ")
     if queue.get("mode") != "passive_offline_priority_assembly":
         raise ValueError("Queue does not describe passive source research")
-    if queue.get("competition_window") != "open":
-        raise CompetitionNotOpen("Competition queue is not open")
     if queue.get("source_commit") != zeus.COMMIT or queue.get("source_evidence_sha256") != review.get("source_evidence_sha256"):
         raise ValueError("Pinned source provenance mismatch")
     if queue.get("policy_sha256") != compact_digest(policy):
@@ -149,7 +160,16 @@ def verify_autohunt_queue(queue: dict, review: dict, policy: dict) -> None:
         raise ValueError("Invalid finding/revenue claims")
     if queue.get("proof_hash") is not None or queue.get("axiom_12_score") is not None:
         raise ValueError("Source queue cannot assert a PoC")
+    window = queue.get("competition_window")
+    if window not in KNOWN_WINDOWS:
+        raise ValueError("Unknown competition window")
+    if queue.get("competition_open_for_review") is not (window == "open"):
+        raise ValueError("Competition window flags disagree")
     cards = queue.get("review_queue")
+    if window != "open":
+        if cards != [] or queue.get("review_questions_queued") != 0:
+            raise ValueError("Non-open competition queue must not carry review cards")
+        raise CompetitionNotOpen(f"Competition queue is not open ({window})")
     if not isinstance(cards, list) or len(cards) != 5:
         raise ValueError("Incomplete research queue")
     expected = {q["id"] for q in policy["research_questions"]}
@@ -168,6 +188,10 @@ def build_map(review: dict, queue: dict, policy: dict, manifest: dict,
     check_policy(policy, manifest)
     indexed = verify_source_review(review, policy)
     verify_autohunt_queue(queue, review, policy)
+    current = competition_window(manifest, at)
+    if current != "open":
+        # A queue compiled while open must not be mapped after the window moves on.
+        raise CompetitionNotOpen(f"Competition window is {current}; queue is stale")
     cards = {c["research_question_id"]: c for c in queue["review_queue"]}
     tests = {}
     for path, blob in sorted(RELATED_TESTS.items()):
@@ -245,10 +269,21 @@ def build_map(review: dict, queue: dict, policy: dict, manifest: dict,
     return result
 
 
+MAP_ARTIFACTS = ("evidence-map.json", "EVIDENCE_MAP.md")
+SKIP_ARTIFACT = "evidence-map-skipped.json"
+
+
+def atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def write_reports(result: dict, outdir: Path) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / "evidence-map.json").write_text(
-        json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (outdir / SKIP_ARTIFACT).unlink(missing_ok=True)
+    atomic_write(outdir / "evidence-map.json",
+                 json.dumps(result, indent=2, sort_keys=True) + "\n")
     lines = [
         "# ZEUS — pinned-source evidence and validation backlog", "",
         "All entries are **research observations**, never verified vulnerabilities.", "",
@@ -269,13 +304,14 @@ def write_reports(result: dict, outdir: Path) -> None:
         lines.append("")
     lines += ["No devnet started. No proof or accepted finding established.", "",
               "Unsigned SHA-256 evidence receipt: " + result["receipt_sha256"], ""]
-    (outdir / "EVIDENCE_MAP.md").write_text("\n".join(lines), encoding="utf-8")
+    atomic_write(outdir / "EVIDENCE_MAP.md", "\n".join(lines))
 
 
-def write_skip(queue: dict, outdir: Path) -> dict:
+def write_skip(queue: dict, outdir: Path, detail: str = "") -> dict:
     skip = {
         "status": "skipped",
         "reason": "competition_window_not_open",
+        "detail": detail,
         "competition_window": queue.get("competition_window"),
         "source_files_verified": 0,
         "related_test_references_verified": 0,
@@ -283,18 +319,19 @@ def write_skip(queue: dict, outdir: Path) -> dict:
         "pocs_reproduced": 0,
     }
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / "evidence-map-skipped.json").write_text(
-        json.dumps(skip, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    for name in MAP_ARTIFACTS:
+        (outdir / name).unlink(missing_ok=True)
+    atomic_write(outdir / SKIP_ARTIFACT, json.dumps(skip, indent=2, sort_keys=True) + "\n")
     print(json.dumps(skip, indent=2, sort_keys=True))
     return skip
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source-review", type=Path, required=True)
     p.add_argument("--autohunt-queue", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, default=Path("artifacts"))
-    args = p.parse_args()
+    args = p.parse_args(argv)
     queue = load_json(args.autohunt_queue)
     try:
         report = build_map(
@@ -303,10 +340,10 @@ def main() -> int:
             load_json(POLICY_PATH),
             load_json(MANIFEST_PATH),
         )
-    except CompetitionNotOpen:
-        # Integrity checks passed; only the window is closed or not yet open.
+    except CompetitionNotOpen as exc:
+        # Every integrity check passed; only the window is closed or not yet open.
         # Record an explicit skip so downstream discovery sync still runs.
-        write_skip(queue, args.output_dir)
+        write_skip(queue, args.output_dir, str(exc))
         return 0
     write_reports(report, args.output_dir)
     print(json.dumps({

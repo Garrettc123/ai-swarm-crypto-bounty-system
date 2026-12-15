@@ -116,13 +116,22 @@ def retry_wait(retry_after,attempt):
         return wait if wait<=MAX_RETRY_AFTER_SECONDS else None
     return 30*(attempt+1)
 
+# Names for github_queries() positions, recorded per listing as discovery evidence.
+QUERY_NAMES=("algora_comments","bounty_label","bounty_title","bounty_crypto")
+
 def merge_github(pages):
-    """Merge several search responses, de-duplicating by issue URL."""
-    rows,seen=[],set()
+    """Merge several search responses, de-duplicating by issue URL. Each row records which
+    queries found it (signals.discovered_by), so triage knows why it was discovered."""
+    rows,by_id=[],{}
     for data in pages:
+        q=data.get("_query") if isinstance(data,dict) else None
+        name=QUERY_NAMES[q] if isinstance(q,int) and 0<=q<len(QUERY_NAMES) else None
         for r in github_rows(data):
-            if r["id"] not in seen:
-                seen.add(r["id"]); rows.append(r)
+            if r["id"] not in by_id:
+                by_id[r["id"]]=r; rows.append(r)
+            if name:
+                found=by_id[r["id"]].setdefault("signals",{}).setdefault("discovered_by",[])
+                if name not in found: found.append(name)
     return rows
 
 def database(path):
@@ -165,7 +174,8 @@ class CryptoBountyHunter:
                 async def fetch_search(url,headers2):
                     """Search with backoff on secondary rate limits; if the token hides items that
                     exist (total_count>0, no items), repeat the query anonymously."""
-                    for attempt in range(3):
+                    attempt,anon_tried=0,False
+                    while True:
                         try:
                             page=await fetch(url,headers2)
                         except aiohttp.ClientResponseError as e:
@@ -174,15 +184,16 @@ class CryptoBountyHunter:
                                 wait=retry_wait(retry,attempt)
                                 if wait is None: raise  # GitHub asked for a longer pause than this job can wait
                                 await asyncio.sleep(wait)
+                                attempt+=1
                                 continue
                             raise
-                        if headers2 and isinstance(page,dict) and page.get("total_count") and not page.get("items"):
+                        if headers2 and not anon_tried and isinstance(page,dict) and page.get("total_count") and not page.get("items"):
+                            # Its own retry, independent of the rate-limit attempts above.
                             LOG.info("token returned no items for %s matches; retrying anonymously",page.get("total_count"))
-                            headers2={}
+                            headers2,anon_tried={},True
                             await asyncio.sleep(SEARCH_SPACING_SECONDS)
                             continue
                         return page
-                    return page
                 async def fetch(url,headers2):
                     async with session.get(url,headers=headers2,allow_redirects=False) as response:
                         response.raise_for_status()
@@ -216,6 +227,7 @@ class CryptoBountyHunter:
                                         LOG.warning("github query failed (%s %s): %s",type(e).__name__,status,q)
                                         break
                                     if not isinstance(page,dict): break
+                                    page["_query"]=n
                                     pages.append(page)
                                     items=page.get("items") or []
                                     fetched+=len(items)

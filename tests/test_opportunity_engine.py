@@ -303,6 +303,50 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertTrue(any("`/attempt #<issue number>`" in a and "`/claim #<issue number>`" in a for a in d["actions"]))
 
 
+class CodeRabbitReviewTests(unittest.TestCase):
+    def run_engine(self, rows, reader, memory=None, **kw):
+        return e.run({"scanned_at": iso(0), "top": rows}, reader, memory or e.Memory(None), set(), now=NOW, **kw)
+
+    def test_task_word_is_not_a_non_cash_reward(self):
+        r = row(80, "Fix NFT metadata parser", body="Bounty: $300", reward=300)
+        self.assertNotIn("non_cash_reward", self.run_engine([r], None)["decisions"][0]["reasons"])
+        token = row(81, "[BOUNTY: 5 RTC] Post RustChain")
+        self.assertIn("non_cash_reward", self.run_engine([token], None)["decisions"][0]["reasons"])
+
+    def test_unverified_gate_blocks_pursue_now(self):
+        r = row(82, "[Bounty $300] Fix crash", body="Acceptance criteria", reward=300)
+        rt = routes("acme", "lib", 82)
+        rt["/repos/acme/lib/issues/82/timeline"] = None  # timeline request failed
+        d = self.run_engine([r], FakeReader(rt))["decisions"][0]
+        self.assertEqual(d["decision"], e.NEEDS_HUMAN, d["reasons"])
+        self.assertTrue(any("unverified gates: linked_prs" in x for x in d["reasons"]))
+
+    def test_comment_discovered_bounty_reaches_enrichment(self):
+        r = row(83, "Crash when exporting large files", labels=(), reward=None)
+        r["signals"]["discovered_by"] = ["algora_comments"]
+        offline = self.run_engine([r], None)["decisions"][0]
+        self.assertNotIn("no_stated_cash_reward", offline["reasons"])
+        bot = {"body": "## 💎 $250 bounty • algora.io\nComment /attempt #83", "author_association": "NONE"}
+        d = self.run_engine([r], FakeReader(routes("acme", "lib", 83, comments=[bot])))["decisions"][0]
+        self.assertNotIn("no_stated_cash_reward", d["reasons"])
+        self.assertEqual(d["rail"], "algora")
+        silent = self.run_engine([r], FakeReader(routes("acme", "lib", 83, comments=[{"body": "+1"}])))["decisions"][0]
+        self.assertIn("no_stated_cash_reward", silent["reasons"], "veto applies once comments show no amount")
+
+    def test_run_can_defer_commit_until_reports_exist(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "mem.sqlite3")
+            m = e.Memory(path)
+            self.run_engine([row(84, "[Bounty $300] Fix", reward=300)], None, m, commit=False)
+            m.close()
+            self.assertIsNone(e.Memory(path).recall("github:acme/lib/issues/84"))
+
+    def test_merge_records_discovery_query(self):
+        item = {"html_url": "https://github.com/a/b/issues/1", "title": "x", "labels": []}
+        rows = b.merge_github([{"_query": 0, "items": [item]}, {"_query": 2, "items": [item]}])
+        self.assertEqual(rows[0]["signals"]["discovered_by"], ["algora_comments", "bounty_title"])
+
+
 class ScannerReviewTests(unittest.TestCase):
     def test_retry_after_is_honoured_in_full_or_given_up(self):
         self.assertEqual(b.retry_wait("100", 0), 100)
@@ -322,10 +366,12 @@ class SpamRuleTests(unittest.TestCase):
 
     def test_aggregator_repo_and_mirrored_titles(self):
         a = row(4428, "[Bounty $3000] Fix ttnn.linear fused-bias reads", reward=3000, owner="z", repo="bounty-plaza")
-        b2 = row(132, "[Web3] [Bounty $3000] Fix ttnn.linear fused-bias reads", reward=3000, owner="q", repo="relay")
+        b2 = row(132, "[Web3] [Bounty $3000] Fix ttnn.linear fused-bias reads", reward=3000, owner="q", repo="relay",
+                 created=1)  # posted after a: the copy
         ds = self.decide_all([a, b2])
         self.assertIn("bounty_aggregator_repo", ds[a["id"]]["reasons"])
         self.assertIn("mirrored_listing", ds[b2["id"]]["reasons"])
+        self.assertNotIn("mirrored_listing", ds[a["id"]]["reasons"], "the earliest listing is the original")
 
     def test_mirror_with_borrowed_rails_is_vetoed(self):
         # Live scan 2026-12-15, bounty-plaza #4409: copies another repo's issue and names three rails.

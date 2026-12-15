@@ -93,6 +93,9 @@ WEIGHTS = {
     "scope_clarity": 0.05,
 }
 MODALITIES = ("text", "labels", "activity", "linked_prs", "repo", "rail")
+# Modalities whose vetoes (crowded/assigned, open PR, dormant/archived repo) must have been
+# observed, not just unobserved-and-silent, before a listing may be PURSUE_NOW.
+GATE_MODALITIES = ("activity", "linked_prs", "repo")
 
 
 # ---- Data structures ---------------------------------------------------------------
@@ -263,11 +266,13 @@ def _parse_time(value):
         return None
 
 
-def perceive_text(row: dict) -> Perception:
+def perceive_text(row: dict, extra_text: str = "") -> Perception:
+    """extra_text: comment bodies read in stage 2 (e.g. a bounty bot's comment stating the amount)."""
     sig = row.get("signals") or {}
     title = str(row.get("title") or "")
     body = str(sig.get("body_excerpt") or "")
-    text = title + "\n" + body
+    text = title + "\n" + body + "\n" + extra_text
+    cash_stated = bool(CASH_REWARD.search(text)) or row.get("reward_max_usd") is not None
     m = ISSUE_URL.fullmatch(str(row.get("url") or ""))
     own_repo = (m[1] + "/" + m[2]).lower() if m else ""
     external = {(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {own_repo}
@@ -275,9 +280,12 @@ def perceive_text(row: dict) -> Perception:
         "mirror_of_external_issue": bool(MIRROR_MARKER.search(body) and external),
         "rails_named": sum(bool(rx.search(text)) for _, rx in RAILS),
         "noise_title": bool(NOISE_TITLE.search(title)),
-        "non_cash_only": (bool(NON_CASH_REWARD.search(title)) and not CASH_REWARD.search(title)) or any(
+        # A non-cash word in the title ("Fix NFT metadata parser") only means a non-cash reward
+        # when no cash amount is stated anywhere; a bracketed token amount ("[50 JNZ]") always does.
+        "non_cash_only": (bool(NON_CASH_REWARD.search(title)) and not cash_stated) or any(
             m.group(1).lower() not in CASH_TICKERS for m in TOKEN_TITLE.finditer(title)),
-        "cash_stated": bool(CASH_REWARD.search(text)) or row.get("reward_max_usd") is not None,
+        "cash_stated": cash_stated,
+        "awaits_comment_evidence": "algora_comments" in (sig.get("discovered_by") or []),
         "solicitation": bool(SOLICITATION.search(body)),
         "has_acceptance_criteria": bool(re.search(r"(acceptance criteria|definition of done|expected behavio|- \[ \])", body, re.I)),
         "body_chars": len(body),
@@ -398,16 +406,23 @@ def _norm_title(title: str) -> str:
 
 
 def population_signals(rows: list) -> dict:
-    """Signals that only exist across the whole scan: bulk-posting repos and mirrored titles."""
-    per_repo, title_repos = {}, {}
+    """Signals that only exist across the whole scan: bulk-posting repos and mirrored titles.
+    For a title posted in several repositories, the earliest listing is kept as the likely
+    original ("mirrored" maps title -> its id); only the later copies are vetoed."""
+    per_repo, by_title = {}, {}
     for r in rows:
         m = ISSUE_URL.fullmatch(r.get("url") or "")
         if not m:
             continue
         repo = (m[1] + "/" + m[2]).lower()
         per_repo[repo] = per_repo.get(repo, 0) + 1
-        title_repos.setdefault(_norm_title(str(r.get("title") or "")), set()).add(repo)
-    return {"per_repo": per_repo, "mirrored": {t for t, repos in title_repos.items() if len(repos) > 1 and len(t) > 12}}
+        by_title.setdefault(_norm_title(str(r.get("title") or "")), []).append((repo, r))
+    mirrored = {}
+    for t, entries in by_title.items():
+        if len(t) > 12 and len({repo for repo, _ in entries}) > 1:
+            first = min(entries, key=lambda e: (str((e[1].get("signals") or {}).get("created_at") or "9999"), e[1]["id"]))
+            mirrored[t] = first[1]["id"]
+    return {"per_repo": per_repo, "mirrored": mirrored}
 
 
 def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None = None) -> list:
@@ -424,7 +439,8 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
         n = population["per_repo"].get((owner + "/" + name).lower(), 0)
         if n >= 6 and not known_rail:
             vetoes.append("bulk_listing_repo(%d)" % n)
-        if _norm_title(str(row.get("title") or "")) in population["mirrored"]:
+        original = population["mirrored"].get(_norm_title(str(row.get("title") or "")))
+        if original is not None and original != row.get("id"):
             vetoes.append("mirrored_listing")
     if name and TRAP_REPO.search(name):
         vetoes.append("bot_trap_repository")
@@ -439,7 +455,9 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
         vetoes.append("non_cash_reward")
     if t.get("solicitation"):
         vetoes.append("solicits_wallet_or_fees")
-    if not t.get("cash_stated") and not lab.get("bounty_label"):
+    if not t.get("cash_stated") and not lab.get("bounty_label") and not (
+            t.get("awaits_comment_evidence") and not act.get("comments_read")):
+        # Found via a bounty bot's comment: the amount may only be stated there, so wait for stage 2.
         vetoes.append("no_stated_cash_reward")
     if lab.get("blocked"):
         vetoes.append("blocked_label")
@@ -500,8 +518,11 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
     if vetoes:
         decision = SKIP
     elif score >= 0.55:
-        decision = PURSUE_NOW if coverage >= 0.8 else NEEDS_HUMAN
+        unverified = [m for m in GATE_MODALITIES if not p[m].observed]
+        decision = PURSUE_NOW if coverage >= 0.8 and not unverified else NEEDS_HUMAN
         reasons.append("score %.2f >= 0.55" % score)
+        if unverified:
+            reasons.append("unverified gates: " + ", ".join(unverified))
     elif score >= 0.35:
         decision = WATCH
         reasons.append("score %.2f in watch band" % score)
@@ -565,8 +586,10 @@ def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: 
                                       count if isinstance(count, int) else None)
         if comments is not None:
             p["activity"] = perceive_activity(row, comments, now, complete)
+            p["activity"].signals["comments_read"] = True
             extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments)
             p["rail"] = perceive_rail(row, extra)
+            p["text"] = perceive_text(row, extra)
         if symbolic_vetoes(p, row, own_owners, population):
             return decide(row, p, now, own_owners, stage, memory_rec, population)
         timeline, complete = get_list(reader, "%s/issues/%s/timeline" % (base, number))
@@ -609,7 +632,9 @@ def refresh_row(row: dict, issue: dict) -> dict:
 
 
 def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set, now: datetime | None = None,
-        max_enrich: int = 40, enrich_seconds: float | None = None) -> dict:
+        max_enrich: int = 40, enrich_seconds: float | None = None, commit: bool = True) -> dict:
+    """commit=False leaves memory uncommitted so the caller can commit only after the
+    reports are published; otherwise a warning (rising competition) could be consumed unseen."""
     if not isinstance(scan, dict) or not isinstance(scan.get("top"), list):
         raise ValueError("scan JSON must contain a top array")
     now = now or datetime.now(timezone.utc)
@@ -639,7 +664,8 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
                 d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]), population)
         memory.remember(d, d.modalities["activity"].get("claims"), at, r)
         decisions.append(d)
-    memory.commit()
+    if commit:
+        memory.commit()
     decisions.sort(key=lambda d: (DECISION_ORDER[d.decision], -d.score))
     counts = {k: sum(d.decision == k for d in decisions) for k in DECISION_ORDER}
     skip_reasons = {}
@@ -755,13 +781,16 @@ def main(argv=None):
         owners.add(os.environ["GITHUB_REPOSITORY_OWNER"].lower())
     memory = Memory(args.memory)
     try:
-        result = run(scan, reader, memory, owners, max_enrich=args.max_enrich, enrich_seconds=args.enrich_seconds)
+        result = run(scan, reader, memory, owners, max_enrich=args.max_enrich, enrich_seconds=args.enrich_seconds,
+                     commit=False)
+        out = Path(args.output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "opportunity-decisions.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+                                                        encoding="utf-8")
+        (out / "OPPORTUNITIES.md").write_text(markdown(result), encoding="utf-8")
+        memory.commit()  # only once both reports exist
     finally:
         memory.close()
-    out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "opportunity-decisions.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (out / "OPPORTUNITIES.md").write_text(markdown(result), encoding="utf-8")
     top = [{"decision": d["decision"], "score": d["score"], "url": d["url"], "reward_usd": d["reward_usd"],
             "why": d["reasons"][:3]} for d in result["decisions"] if d["decision"] != SKIP][:15]
     print(json.dumps({"decision_counts": result["decision_counts"], "actionable": top,

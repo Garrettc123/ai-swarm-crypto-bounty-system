@@ -62,6 +62,8 @@ jobs:
           restore-keys: opportunity-memory-
       - name: RHNS opportunity decisions (read-only; proposes actions, never acts)
         id: rhns
+        # Advisory only: a failure here must not block AutoHunt, the evidence map or the queue push.
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

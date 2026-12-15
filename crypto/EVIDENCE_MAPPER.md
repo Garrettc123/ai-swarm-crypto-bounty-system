@@ -12,7 +12,7 @@ The mapper:
 - Inventories Rust function declarations and `#[test]`, `#[tokio::test]`, `#[rstest]` declarations through **textual indexing only**.
 - Links keyword signal locations to nearby textual function declarations, explicitly not compiler-level ownership or execution coverage.
 - Builds a five-question validation backlog with source lines, adjacent test references, and the independent manual scope/known-issues gate.
-- Creates `artifacts/evidence-map.json` and `artifacts/EVIDENCE_MAP.md` plus an unsigned SHA-256 metadata-integrity receipt.
+- Creates `artifacts/evidence-map.json` and `artifacts/EVIDENCE_MAP.md` plus an unsigned SHA-256 metadata-integrity receipt, **only while the competition window is open**.
 
 All network requests are fixed HTTPS GETs to seven public paths in the exact pinned official competition fork. No live JSON-RPC calls, vulnerability probing, fuzzing, exploitation, devnet startup, external report submission, wallet activity, production deployment, or cloud provisioning occur.
 
@@ -28,6 +28,20 @@ python3 crypto/evidence_mapper.py \
   --autohunt-queue artifacts/autohunt-queue.json \
   --output-dir artifacts/
 ```
+
+### When the competition window is not open
+
+If the AutoHunt queue passes every integrity check (receipt, schema, pinned
+provenance, policy revision, zero claims, no PoC) but the competition window is
+`closed` or `not_started`, either in the queue or recomputed from the manifest at
+run time, the mapper does not build a map. It writes
+`artifacts/evidence-map-skipped.json` with `"status": "skipped"`, the window, and
+zero claims, then exits `0` so the rest of the scan pipeline still runs. Each
+outcome removes the other's artifacts, so an output directory never holds both a
+map and a skip record.
+
+A queue that fails any integrity check, or carries an unknown window value, still
+exits non-zero. It is never reported as a skip.
 
 This output **does not prove Rust test coverage**, semantic correctness, an exploit, or likely bounty award. Rust tests need a separately qualified isolated Linux runner and scope review; the private runner readiness workflow is in the distinct private control-plane PR. The official immutable competition baseline and permitted **local-only** testing remain controlling.
 

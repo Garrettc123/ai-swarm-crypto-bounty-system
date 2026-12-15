@@ -75,6 +75,109 @@ fn another() {}
         with self.assertRaises(ValueError):
             verify_autohunt_queue(closed, self.review, self.policy)
 
+    def _closed_queue(self):
+        return compile_queue(self.policy, self.manifest, self.review, None,
+                             at=datetime(2026, 12, 1, 12, tzinfo=timezone.utc))
+
+    @staticmethod
+    def _resign(queue):
+        from crypto.autohunt import compact_digest
+        queue = {k: v for k, v in queue.items() if k != "receipt_sha256"}
+        queue["receipt_sha256"] = compact_digest(queue)
+        return queue
+
+    def test_closed_competition_is_a_typed_skip_not_integrity_failure(self):
+        from crypto.evidence_mapper import CompetitionNotOpen
+        closed = self._closed_queue()
+        with self.assertRaises(CompetitionNotOpen):
+            verify_autohunt_queue(closed, self.review, self.policy)
+        tampered = dict(closed, competition_window="open")
+        with self.assertRaises(ValueError) as ctx:
+            verify_autohunt_queue(tampered, self.review, self.policy)
+        self.assertNotIsInstance(ctx.exception, CompetitionNotOpen)
+
+    def test_invalid_closed_queue_fails_integrity_not_skip(self):
+        """A closed queue with a valid receipt but bad invariants must not skip."""
+        from crypto.evidence_mapper import CompetitionNotOpen
+        closed = self._closed_queue()
+        for field, value in (("source_commit", "0" * 40),
+                             ("policy_sha256", "0" * 64),
+                             ("findings_confirmed", 1),
+                             ("proof_hash", "deadbeef"),
+                             ("review_queue", [{"id": "x"}]),
+                             ("competition_open_for_review", True)):
+            bad = self._resign(dict(closed, **{field: value}))
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError) as ctx:
+                    verify_autohunt_queue(bad, self.review, self.policy)
+                self.assertNotIsInstance(ctx.exception, CompetitionNotOpen)
+
+    def test_unknown_window_value_rejected(self):
+        from crypto.evidence_mapper import CompetitionNotOpen
+        for value in (None, "paused", ""):
+            bad = self._resign(dict(self._closed_queue(), competition_window=value))
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    verify_autohunt_queue(bad, self.review, self.policy)
+                self.assertNotIsInstance(ctx.exception, CompetitionNotOpen)
+
+    def test_stale_open_queue_is_skipped_after_window_closes(self):
+        from crypto.evidence_mapper import CompetitionNotOpen
+        with self.assertRaises(CompetitionNotOpen):
+            build_map(self.review, self.queue, self.policy, self.manifest,
+                      fetch_test=lambda path: b"", fetch_source=lambda path: b"",
+                      at=datetime(2026, 12, 1, 12, tzinfo=timezone.utc))
+
+    def test_cli_closed_queue_exits_zero_with_zero_claim_skip(self):
+        import json
+        from crypto.evidence_mapper import main
+        with TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "review.json").write_text(json.dumps(self.review), encoding="utf-8")
+            (d / "queue.json").write_text(json.dumps(self._closed_queue()), encoding="utf-8")
+            out = d / "out"
+            out.mkdir()
+            (out / "evidence-map.json").write_text("{}", encoding="utf-8")
+            (out / "EVIDENCE_MAP.md").write_text("stale", encoding="utf-8")
+            rc = main(["--source-review", str(d / "review.json"),
+                       "--autohunt-queue", str(d / "queue.json"),
+                       "--output-dir", str(out)])
+            self.assertEqual(0, rc)
+            skip = json.loads((out / "evidence-map-skipped.json").read_text(encoding="utf-8"))
+            self.assertEqual("skipped", skip["status"])
+            self.assertEqual("closed", skip["competition_window"])
+            for key in ("findings_verified", "pocs_reproduced",
+                        "source_files_verified", "related_test_references_verified"):
+                self.assertEqual(0, skip[key])
+            self.assertFalse((out / "evidence-map.json").exists())
+            self.assertFalse((out / "EVIDENCE_MAP.md").exists())
+
+    def test_cli_tampered_closed_queue_fails(self):
+        import json
+        from crypto.evidence_mapper import main
+        with TemporaryDirectory() as d:
+            d = Path(d)
+            bad = self._resign(dict(self._closed_queue(), source_commit="0" * 40))
+            (d / "review.json").write_text(json.dumps(self.review), encoding="utf-8")
+            (d / "queue.json").write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                main(["--source-review", str(d / "review.json"),
+                      "--autohunt-queue", str(d / "queue.json"),
+                      "--output-dir", str(d / "out")])
+            self.assertFalse((d / "out" / "evidence-map-skipped.json").exists())
+
+    def test_write_reports_clears_previous_skip(self):
+        import json
+        from crypto.evidence_mapper import write_reports, write_skip
+        with TemporaryDirectory() as d:
+            out = Path(d)
+            write_skip({"competition_window": "closed"}, out)
+            write_reports({"source_files_verified": 0, "related_test_references_verified": 0,
+                           "records": [], "receipt_sha256": "0" * 64}, out)
+            self.assertFalse((out / "evidence-map-skipped.json").exists())
+            self.assertTrue((out / "evidence-map.json").exists())
+            self.assertEqual([], [p.name for p in out.iterdir() if p.suffix == ".tmp"])
+
     def test_pinned_source_authentication_catches_substitution(self):
         # The fixture simulates offline content, not real pinned project files.
         with self.assertRaises(ValueError):

@@ -90,14 +90,19 @@ jobs:
               if os.path.isfile(mapper):
                   with open(mapper, encoding='utf-8') as src:
                       evidence = json.load(src)
-                  f.write(f"\\nZEUS evidence map: {evidence['source_files_verified']} pinned source files and {evidence['related_test_references_verified']} related test references.\\n")
-                  f.write("Rust tests, local devnet and PoCs executed: none.\\n")
+                  f.write(f"\nZEUS evidence map: {evidence['source_files_verified']} pinned source files and {evidence['related_test_references_verified']} related test references.\n")
+                  f.write("Rust tests, local devnet and PoCs executed: none.\n")
+              skipped = 'artifacts/evidence-map-skipped.json'
+              if os.path.isfile(skipped):
+                  with open(skipped, encoding='utf-8') as src:
+                      skip = json.load(src)
+                  f.write(f"\nZEUS evidence map skipped: competition window is {skip['competition_window']}.\n")
               auto = 'artifacts/autohunt-queue.json'
               if os.path.isfile(auto):
                   with open(auto, encoding='utf-8') as src:
                       queue = json.load(src)
-                  f.write(f"\\n## ZEUS AutoHunt\\n\\nResearch questions queued: {queue['review_questions_queued']} (not findings).\\n\\n")
-                  f.write(f"Competition window: {queue['competition_window']}. Verified findings/submissions/payout: 0/0/$0.\\n")
+                  f.write(f"\n## ZEUS AutoHunt\n\nResearch questions queued: {queue['review_questions_queued']} (not findings).\n\n")
+                  f.write(f"Competition window: {queue['competition_window']}. Verified findings/submissions/payout: 0/0/$0.\n")
           PY
           fi
       - uses: actions/upload-artifact@v4

@@ -328,6 +328,17 @@ class CodeRabbitReviewTests(unittest.TestCase):
             r = row(89, title)
             self.assertIn("non_cash_reward", self.run_engine([r], None)["decisions"][0]["reasons"], title)
 
+    def test_bounty_prefix_task_with_cash_only_in_comment_reaches_stage_two(self):
+        r = row(90, "Bounty: Fix 5 NFT metadata errors", labels=("bounty",))
+        pre = self.run_engine([r], None)["decisions"][0]
+        self.assertNotIn("non_cash_reward", pre["reasons"])
+        bot = {"body": "💎 $300 bounty via algora.io", "author_association": "NONE"}
+        d = self.run_engine([r], FakeReader(routes("acme", "lib", 90, comments=[bot])))["decisions"][0]
+        self.assertNotIn("non_cash_reward", d["reasons"])
+        self.assertGreaterEqual(d["stage_reached"], 2)
+        for title in ("Bounty: 5 RTC - post RustChain", "Bounty - up to 200 RTC"):
+            self.assertIn("non_cash_reward", self.run_engine([row(91, title)], None)["decisions"][0]["reasons"], title)
+
     def test_low_score_comment_discovered_listing_is_enriched(self):
         r = row(86, "Crash when exporting large files", labels=(), created=20, comments=2, assoc="NONE")
         r["signals"]["discovered_by"] = ["algora_comments"]

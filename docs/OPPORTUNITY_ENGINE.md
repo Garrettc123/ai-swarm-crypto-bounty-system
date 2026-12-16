@@ -188,6 +188,7 @@ seconds. Each query logs its match and item counts, results are de-duplicated, a
 comment count, assignees, author association, created date and a body excerpt) are kept for the engine.
 A fifth query looks for Opire-related bounty comments on recently updated, unassigned issues (at most one
 page per scan). A discovery match is not evidence of payment: trusted comment evidence still has to be read.
+Product-price lines and generic Opire onboarding examples are excluded from issue-specific reward extraction.
 Opire creators arrange payment directly; a merge is not payment confirmation. The documented `/try` command
 counts as competition when Opire context is present; see https://docs.opire.dev/overview/commands and
 https://docs.opire.dev/rewards/pricing. An immediate-pursuit decision also requires a current successful

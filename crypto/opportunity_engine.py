@@ -672,13 +672,22 @@ def _usd(amount: str):
     return value * 1000 if m.group(2) == "k" else value  # EUR/GBP taken at par: a scoring scale, not a quote
 
 
-CODE_SPAN = re.compile(r"```.*?(?:```|$)|`[^`\n]*`", re.S)
+CODE_SPAN = re.compile(r"\x60\x60\x60.*?(?:\x60\x60\x60|$)|\x60[^\x60\n]*\x60|<code\b[^>]*>.*?(?:</code\s*>|$)", re.S | re.I)
+# Generic bot onboarding instructions and product prices are not an issue-specific offer.
+OPIRE_HELP = re.compile(r"<details\b[^>]*>\s*<summary\b[^>]*>\s*This repo is using Opire\b.*?(?:</details\s*>|$)",
+                        re.I | re.S)
+PRODUCT_PRICE = re.compile(r"\b(?:maker disclosure|paid (?:tool|product|software|subscription)|"
+                           r"product (?:price|page)|subscription price|purchase price)\b", re.I)
+
 
 
 def offered_amounts(title: str, body: str, extra_text: str = "") -> list:
     """Cash amounts stated as this issue's reward, as [{"source", "amount", "usd"}]. Text quoted as code
     ("`We offer rewards up to $50,000`" from a README) is a quotation, not this issue's offer."""
-    title, body, extra_text = (CODE_SPAN.sub(" ", t) for t in (title, body, extra_text))
+    title, body, extra_text = (CODE_SPAN.sub(" ", OPIRE_HELP.sub(" ", t)) for t in (title, body, extra_text))
+    # Discard promotional lines, not separate affirmative reward lines in the same listing.
+    title, body, extra_text = ("\n".join(line for line in t.splitlines() if not PRODUCT_PRICE.search(line))
+                               for t in (title, body, extra_text))
     found = [("title", m.group("a")) for m in TITLE_AMOUNT.finditer(title)]
     for source, text in (("title", title), ("body", body), ("comments", extra_text)):
         for m in OFFERED_AMOUNT.finditer(text):

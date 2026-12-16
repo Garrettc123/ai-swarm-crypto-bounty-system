@@ -585,6 +585,26 @@ class LiveScanRegressionTests(unittest.TestCase):
         bot = "## 💎 $250 bounty • Acme\n### Steps to solve:\n1. Comment `/attempt #5` with your plan"
         self.assertEqual([o["usd"] for o in e.offered_amounts("Fix parser", "", bot)], [250])
 
+    def test_product_price_and_opire_help_are_not_a_bounty(self):
+        # MisakaNet #6562: a maker advertising a paid tool, not an issue sponsor.
+        body = ("I maintain a small evidence-first screening CLI (**maker disclosure, paid tool, US$9**).\n"
+                "Product page: https://example.com/tool\n"
+                "<details><summary>This repo is using Opire - what does it mean?</summary>"
+                "Everyone can add rewards for this issue commenting <code>/reward 100 USD</code>. "
+                "Example: $100 bounty.</details>")
+        r = row(6562, "[feedback] Funding/claim-state triage for question-bounties",
+                body=body, reward=9, labels=("bounty",), assoc="NONE")
+        r["signals"]["discovered_by"] = ["opire_comments"]
+        self.assertEqual(e.offered_amounts(r["title"], body), [])
+        self.assertFalse(e.perceive_text(r).signals["cash_stated"])
+        decision = self.decide([r], FakeReader(routes("acme", "lib", 6562)))[r["id"]]
+        self.assertIsNone(decision["reward_usd"])
+        self.assertNotEqual(decision["decision"], e.PURSUE_NOW)
+        # An actual separately stated sponsor reward survives promotional prose.
+        offers = e.offered_amounts("Fix parser", body + "\nBounty: $300 for this fix")
+        self.assertEqual([o["usd"] for o in offers], [300])
+        self.assertEqual(e.offered_amounts("Fix parser", "<code>Reward: $500</code>"), [])
+
     def test_offered_amount_forms(self):
         cases = {("Fix parser", "Bounty: $300"): 300, ("Fix parser", "## 💎 $250 bounty"): 250,
                  ("[$150] Fix parser", ""): 150, ("Fix parser (25 USDC)", ""): 25,

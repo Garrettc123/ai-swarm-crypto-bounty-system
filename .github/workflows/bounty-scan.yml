@@ -70,11 +70,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -m unittest discover -s tests -p 'test_opportunity_engine.py' -v
+          python -m unittest discover -s tests -p 'test_opportunity_rhns.py' -v
           mkdir -p memory
           python crypto/opportunity_engine.py \
             --input artifacts/latest-bounties.json \
             --output-dir artifacts/ \
             --memory memory/opportunity-memory.sqlite3 \
+            --feedback crypto/opportunity_feedback.jsonl \
+            --packets-dir artifacts/work-packets \
             --budget 200 --max-enrich 40 --enrich-seconds 240
       - name: Save opportunity working memory
         # Only a completed engine run updates memory; a failed run leaves the last good state.

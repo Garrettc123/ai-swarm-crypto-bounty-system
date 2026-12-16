@@ -2,7 +2,10 @@
 """RHNS opportunity engine: decide which public bounty listings are worth a human's time.
 
 Recursive, Hierarchical, Neuro-Symbolic (see ai-business-platform docs/architecture/
-neuro-symbolic-reasoning-systems.md), mapped onto bounty triage:
+neuro-symbolic-reasoning-systems.md), mapped onto bounty triage. Each scan runs one cognitive
+cycle: perceive -> retrieve (episodic memory, knowledge graph) -> match rules -> learned check ->
+recursive evidence search -> decide -> deliberate -> act -> learn and consolidate -> reflect.
+The modules behind each step are in crypto/rhns/; this file is the procedural core.
 
 * Perception (multimodal): each listing is observed through independent modalities:
   text, labels, activity (comments/claims), linked pull requests, repository health
@@ -24,6 +27,15 @@ neuro-symbolic-reasoning-systems.md), mapped onto bounty triage:
   noise ratio, budget use, coverage and each discovery query's yield.
 * Discovery feedback: repositories whose every listing was population noise are kept in
   memory for 14 days; the scanner leaves them out of its next searches (--exclude-from).
+* Declarative memory: a knowledge graph of owners, repositories, listings and rails, with
+  expiring facts (agent traps, awards paid, cash offers, a person's feedback) that later runs
+  and sibling listings reason over: an owner with two trap listings is vetoed everywhere.
+* Learned layer: an online logistic model (p_offer) trained on the rules' verdicts and on a
+  person's feedback. It never vetoes; when mature it can only send a PURSUE_NOW to a person.
+* Recursive search: listings are advanced one evidence step at a time, best first, and what one
+  step learns about a repository is shared with its siblings.
+* Deliberation and motor: each listing that asks for a person gets explicit checks and a work
+  packet; procedural and episodic memory track rule precision and drift between runs.
 
 Safety contract: read-only. The engine never comments, claims, opens PRs, submits
 findings or moves money. Actions are proposals that a human performs personally,
@@ -41,9 +53,18 @@ from pathlib import Path
 import http.client
 import re
 import sqlite3
+import sys
 import time
 import urllib.error
 import urllib.request
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:  # the rhns package sits next to this file, also when loaded by path in tests
+    sys.path.insert(0, _HERE)
+from rhns import deliberation, feedback as feedback_io, learner, motor, search  # noqa: E402
+from rhns.episodes import Episodes  # noqa: E402
+from rhns.graph import KnowledgeGraph, listing_node, owner_node, rail_node, repo_node  # noqa: E402
+from rhns.procedural import ProceduralMemory  # noqa: E402
 
 API = "https://api.github.com"
 ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/issues/(\d+)")
@@ -136,6 +157,11 @@ CLAIM_COMMENT = re.compile(
     r"i\s+will\s+work\s+on|working\s+on\s+(this|it)\b|let\s+me\s+(take|work))",
     re.I | re.M,
 )
+# A maintainer's or bounty bot's notice that the bounty was already paid ("@x has been awarded $50").
+AWARD_NOTICE = re.compile(
+    r"(\b(?:has|have)\s+been\s+(?:awarded|rewarded|paid(?:\s+out)?)\b"
+    r"|\bbounty\s+(?:was\s+|has\s+been\s+)?(?:awarded|paid\s+out)\b"
+    r"|\bawarded\s+(?:the\s+)?bounty\b)", re.I)
 TOKEN_TITLE = re.compile(r"\[\s*\d[\d,.]*\s*([A-Za-z]{2,6})\s*\]")
 CASH_TICKERS = {"usd", "usdc", "usdt", "dai", "eur", "gbp", "btc", "sats", "sat", "eth"}
 AGGREGATOR_REPO = re.compile(r"bount(y|ies)", re.I)
@@ -164,6 +190,12 @@ WEIGHTS = {
     "rail_trust": 0.10,   # known payout rail or maintainer-posted bounty
     "scope_clarity": 0.05,
 }
+PURSUE_AT, WATCH_AT = 0.55, 0.35  # score bars for PURSUE_NOW / NEEDS_HUMAN and for WATCH
+DORMANT_DAYS = 120
+OWNER_TRAP_MIN = 2      # trap listings from one owner before every listing of that owner is vetoed
+DOUBT_BELOW = 0.2       # a mature learned layer below this sends a PURSUE_NOW to a person instead
+OVER_VETO_ABOVE = 0.9   # a mature learned layer above this flags a content veto for review
+FEEDBACK_WEIGHT = 5.0   # a person's label counts this many times a rule's weak label
 MODALITIES = ("text", "labels", "activity", "linked_prs", "repo", "rail")
 # Modalities whose vetoes (crowded/assigned, open PR, dormant/archived repo) must have been
 # observed, not just unobserved-and-silent, before a listing may be PURSUE_NOW.
@@ -195,6 +227,10 @@ class Decision:
     rail: str | None
     first_seen: str | None = None
     fresh: bool = False
+    rules: list = field(default_factory=list)       # symbolic rules that vetoed it (base names)
+    p_offer: float | None = None                    # learned layer's probability of a genuine paid offer
+    graph: dict = field(default_factory=dict)       # facts retrieved from the knowledge graph
+    deliberation: dict | None = None                # explicit checks, for listings that ask for a person
 
     def as_dict(self):
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -266,11 +302,17 @@ def get_list(reader, path: str, expected: int | None = None):
     return items, False
 
 
-# ---- Working memory -----------------------------------------------------------------
+# ---- Hierarchical memory ------------------------------------------------------------
 
 class Memory:
-    """Listing history across runs. Writes stay in one transaction until commit(), so a run
-    that fails part-way leaves the stored memory exactly as the last complete run left it."""
+    """Long-term memory in one SQLite file, in tiers (as in MemGPT and the Common Model of Cognition):
+
+    * episodic: every listing's history across runs (listing_memory) and one record per run (episodes);
+    * declarative: the knowledge graph (rhns.graph), including repository snapshots;
+    * procedural: rule and evidence-step statistics (rhns.procedural) and the learned layer's weights.
+
+    Writes stay in one transaction until commit(), so a run that fails part-way leaves the stored
+    memory exactly as the last complete run left it. forget() keeps the file bounded."""
 
     def __init__(self, path: str | None):
         if path:
@@ -280,8 +322,22 @@ class Memory:
             "CREATE TABLE IF NOT EXISTS listing_memory (id TEXT PRIMARY KEY, first_seen TEXT, "
             "last_seen TEXT, last_decision TEXT, last_claims INTEGER, runs INTEGER)")
         cols = {r[1] for r in self.con.execute("PRAGMA table_info(listing_memory)")}
-        if "row_json" not in cols:
-            self.con.execute("ALTER TABLE listing_memory ADD COLUMN row_json TEXT")
+        for col, kind in (("row_json", "TEXT"), ("last_rules", "TEXT"), ("last_score", "REAL"), ("last_p_offer", "REAL")):
+            if col not in cols:
+                self.con.execute("ALTER TABLE listing_memory ADD COLUMN %s %s" % (col, kind))
+        self.graph = KnowledgeGraph(self.con)
+        self.episodes = Episodes(self.con)
+        self.procedural = ProceduralMemory(self.con)
+        self.con.execute("CREATE TABLE IF NOT EXISTS model_meta (name TEXT PRIMARY KEY, bias REAL, updates INTEGER, "
+                         "positives INTEGER, negatives INTEGER)")
+        self.con.execute("CREATE TABLE IF NOT EXISTS model_weights (name TEXT, bucket INTEGER, w REAL, "
+                         "PRIMARY KEY (name, bucket))")
+        # Which label each listing last taught the model, so a listing seen every day is learned from once.
+        self.con.execute("CREATE TABLE IF NOT EXISTS model_examples (id TEXT PRIMARY KEY, label INTEGER, source TEXT, at TEXT)")
+        # Each feedback line once, with what the engine had said about the listing (for calibration).
+        self.con.execute("CREATE TABLE IF NOT EXISTS feedback_log (key TEXT PRIMARY KEY, id TEXT, outcome TEXT, "
+                         "usd REAL, at TEXT, engine_decision TEXT, engine_p_offer REAL)")
+        self._model = None
         # Discovery feedback: repositories whose every listing was population noise. The scanner
         # leaves them out of its next searches, so truncated result pages reach new repositories.
         self.con.execute(
@@ -333,18 +389,195 @@ class Memory:
     def remember(self, d: Decision, claims: int | None, at: str, row: dict | None = None):
         row_json = json.dumps(row, ensure_ascii=False)[:20000] if isinstance(row, dict) else None
         self.con.execute(
-            "INSERT INTO listing_memory (id,first_seen,last_seen,last_decision,last_claims,runs,row_json) "
-            "VALUES (?,?,?,?,?,1,?) ON CONFLICT(id) DO UPDATE SET "
+            "INSERT INTO listing_memory (id,first_seen,last_seen,last_decision,last_claims,runs,row_json,"
+            "last_rules,last_score,last_p_offer) VALUES (?,?,?,?,?,1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
             "last_seen=excluded.last_seen,last_decision=excluded.last_decision,"
             "last_claims=COALESCE(excluded.last_claims,listing_memory.last_claims),runs=listing_memory.runs+1,"
-            "row_json=COALESCE(excluded.row_json,listing_memory.row_json)",
-            (d.id, at, at, d.decision, claims, row_json))
+            "row_json=COALESCE(excluded.row_json,listing_memory.row_json),last_rules=excluded.last_rules,"
+            "last_score=excluded.last_score,last_p_offer=excluded.last_p_offer",
+            (d.id, at, at, d.decision, claims, row_json, json.dumps(d.rules), d.score, d.p_offer))
+
+    def row_for(self, id_: str):
+        got = self.con.execute("SELECT row_json FROM listing_memory WHERE id=?", (id_,)).fetchone()
+        try:
+            row = json.loads(got[0]) if got and got[0] else None
+        except ValueError:
+            return None
+        return row if isinstance(row, dict) and row.get("id") == id_ else None
+
+    def verdict(self, id_: str):
+        """The engine's last verdict on a listing: (decision, rules) or None."""
+        got = self.con.execute("SELECT last_decision,last_rules FROM listing_memory WHERE id=?", (id_,)).fetchone()
+        if got is None:
+            return None
+        try:
+            rules = json.loads(got[1]) if got[1] else []
+        except ValueError:
+            rules = []
+        return got[0], [r for r in rules if isinstance(r, str)]
+
+    # ---- procedural memory: the learned layer's parameters ----------------------------
+    def model(self, name: str = "p_offer") -> learner.OnlineLogit:
+        if self._model is None:
+            meta = self.con.execute("SELECT bias,updates,positives,negatives FROM model_meta WHERE name=?",
+                                    (name,)).fetchone()
+            weights = dict(self.con.execute("SELECT bucket,w FROM model_weights WHERE name=?", (name,)))
+            self._model = learner.OnlineLogit(weights, *(meta or (0.0, 0, 0, 0)))
+        return self._model
+
+    def save_model(self, model: learner.OnlineLogit, name: str = "p_offer"):
+        self.con.execute("INSERT OR REPLACE INTO model_meta (name,bias,updates,positives,negatives) VALUES (?,?,?,?,?)",
+                         (name, model.bias, model.updates, model.positives, model.negatives))
+        self.con.execute("DELETE FROM model_weights WHERE name=?", (name,))
+        self.con.executemany("INSERT INTO model_weights (name,bucket,w) VALUES (?,?,?)",
+                             ((name, j, w) for j, w in model.w.items()))
+
+    def trained_label(self, id_: str):
+        got = self.con.execute("SELECT label,source FROM model_examples WHERE id=?", (id_,)).fetchone()
+        return (got[0], got[1]) if got else (None, None)
+
+    def mark_trained(self, id_: str, label: int, source: str, at: str):
+        self.con.execute("INSERT OR REPLACE INTO model_examples (id,label,source,at) VALUES (?,?,?,?)",
+                         (id_, label, source, at))
+
+    # ---- recursion over outcomes: a person's feedback ---------------------------------
+    def ingest_feedback(self, entries: list, now: datetime) -> dict:
+        """Learn from feedback lines not seen before: facts in the knowledge graph (an owner who paid,
+        a scam), confirmation or contradiction of the rules that vetoed the listing, and a strong label
+        for the learned layer when the listing's text is still in memory."""
+        at = now.isoformat(timespec="seconds")
+        model, examples, new = self.model(), [], 0
+        for e in entries:
+            key = feedback_io.entry_key(e)
+            if self.con.execute("SELECT 1 FROM feedback_log WHERE key=?", (key,)).fetchone():
+                continue
+            new += 1
+            said = self.con.execute("SELECT last_decision,last_p_offer FROM listing_memory WHERE id=?",
+                                    (e["id"],)).fetchone() or (None, None)
+            self.con.execute("INSERT INTO feedback_log (key,id,outcome,usd,at,engine_decision,engine_p_offer) "
+                             "VALUES (?,?,?,?,?,?,?)", (key, e["id"], e["outcome"], e.get("usd"), at, *said))
+            owner, repo = e["id"].split(":", 1)[1].split("/issues/")[0].split("/", 1)
+            ttl = 730 if e["outcome"] == "paid" else 365
+            for entity in (listing_node(e["id"]), repo_node(owner + "/" + repo), owner_node(owner)):
+                self.graph.fact(entity, e["outcome"], "feedback:" + e["id"], now, e.get("usd") or 1.0, ttl)
+            verdict = self.verdict(e["id"])
+            if verdict and verdict[0] == SKIP and verdict[1]:
+                self.procedural.feedback(verdict[1], confirmed=e["outcome"] in ("not_real", "scam"))
+            row = self.row_for(e["id"])
+            if row is not None:
+                label = 1 if e["outcome"] in ("paid", "real") else 0
+                examples.append((listing_features(row), label, FEEDBACK_WEIGHT))
+                self.mark_trained(e["id"], label, "feedback", at)
+        if examples:
+            model.fit(examples, epochs=3)
+            self.save_model(model)
+        total = int(self.con.execute("SELECT COUNT(*) FROM feedback_log").fetchone()[0])
+        return {"new": new, "learned_from": len(examples), "total": total}
+
+    def calibration(self) -> dict:
+        """How the engine's verdicts held up against a person's outcomes: for listings it sent to a
+        person, the share that were real; and the learned layer's Brier score where it had a view."""
+        rows = list(self.con.execute("SELECT engine_decision,outcome,engine_p_offer FROM feedback_log"))
+        sent = [o for d, o, _ in rows if d in (PURSUE_NOW, NEEDS_HUMAN)]
+        good = sum(o in ("paid", "real") for o in sent)
+        scored = [(p, 1.0 if o in ("paid", "real") else 0.0) for _, o, p in rows if p is not None]
+        return {"feedback": len(rows), "sent_to_person": len(sent),
+                "sent_and_real": good, "precision_sent": round(good / len(sent), 2) if sent else None,
+                "missed": sum(1 for d, o, _ in rows if d in (SKIP, WATCH) and o in ("paid", "real")),
+                "brier_p_offer": round(sum((p - y) ** 2 for p, y in scored) / len(scored), 3) if scored else None}
+
+    # ---- forgetting -----------------------------------------------------------------
+    def forget(self, now: datetime) -> dict:
+        """Bounded memory: skipped listings unseen for 60 days are dropped (their full text after 30),
+        anything unseen for 120 days goes, lapsed discovery exclusions go after 30 days, and the graph,
+        the episode log and old training marks expire on their own schedules."""
+        def ago(days):
+            return (now - timedelta(days=days)).isoformat(timespec="seconds")
+        out = {"listings": self.con.execute(
+            "DELETE FROM listing_memory WHERE (last_decision=? AND last_seen<?) OR last_seen<?",
+            (SKIP, ago(60), ago(120))).rowcount}
+        out["listing_texts"] = self.con.execute(
+            "UPDATE listing_memory SET row_json=NULL WHERE last_decision=? AND last_seen<? AND row_json IS NOT NULL",
+            (SKIP, ago(30))).rowcount
+        out["exclusions"] = self.con.execute("DELETE FROM discovery_exclusions WHERE until<?", (ago(30),)).rowcount
+        out.update(self.graph.forget(now))
+        out["episodes"] = self.episodes.forget()
+        out["training_marks"] = self.con.execute("DELETE FROM model_examples WHERE at<?", (ago(365),)).rowcount
+        return {k: v for k, v in out.items() if v}
+
+    def size(self) -> dict:
+        return {"listings": int(self.con.execute("SELECT COUNT(*) FROM listing_memory").fetchone()[0]),
+                **{"graph_" + k: v for k, v in self.graph.size().items()},
+                "episodes": self.episodes.count(),
+                "model_features": len(self.model().w)}
 
     def commit(self):
         self.con.commit()
 
     def close(self):
         self.con.close()
+
+
+class WorkingMemory:
+    """The run's main context (MemGPT's term): knowledge paged in from long-term memory for the
+    listings in play, and observations they share during the run (repository snapshots, agent
+    traps seen in this scan). Discarded at the end of the run; consolidation decides what is kept."""
+
+    def __init__(self, kg: KnowledgeGraph | None, now: datetime):
+        self.kg, self.now = kg, now
+        self.snapshots: dict = {}
+        self.traps: dict = {}  # owner -> listing ids that asked agents for their instructions, this run
+        self._facts: dict = {}
+        self._trap_sources: dict = {}
+        self.stats = {"facts_paged_in": 0, "snapshot_reuse": 0, "ended_from_memory": 0}
+
+    def _facts_of(self, entity: str) -> dict:
+        if entity not in self._facts:
+            self._facts[entity] = self.kg.facts(entity, self.now) if self.kg is not None else {}
+            self.stats["facts_paged_in"] += len(self._facts[entity])
+        return self._facts[entity]
+
+    def note_trap(self, owner: str, listing_id: str) -> bool:
+        """True if this is new to working memory."""
+        seen = self.traps.setdefault(owner.lower(), set())
+        if listing_id in seen:
+            return False
+        seen.add(listing_id)
+        return True
+
+    def signals(self, row: dict) -> dict:
+        m = ISSUE_URL.fullmatch(str(row.get("url") or ""))
+        if not m:
+            return {}
+        owner, repo = m[1].lower(), (m[1] + "/" + m[2]).lower()
+        of, rf = self._facts_of(owner_node(owner)), self._facts_of(repo_node(repo))
+        lf = self._facts_of(listing_node(row["id"]))
+        if owner not in self._trap_sources:
+            self._trap_sources[owner] = set(self.kg.sources(owner_node(owner), "agent_trap", self.now)) if self.kg else set()
+        traps = (self._trap_sources[owner] | self.traps.get(owner, set())) - {row["id"]}
+
+        def n(facts, kind):
+            return (facts.get(kind) or {}).get("count", 0)
+
+        return {"owner_traps": len(traps), "payer_history": n(of, "awarded") + n(of, "paid"),
+                "flagged_scam": n(of, "scam"),
+                "listing_feedback": next((k for k in ("scam", "not_real", "paid", "real") if n(lf, k)), None),
+                "repo_noise": n(rf, "noise"), "repo_cash_offers": n(rf, "cash_offer")}
+
+    def snapshot(self, repo: str):
+        if repo in self.snapshots:
+            self.stats["snapshot_reuse"] += 1
+            return self.snapshots[repo]
+        snap = self.kg.snapshot(repo, self.now) if self.kg is not None else None
+        if snap is not None:
+            self.snapshots[repo] = snap
+            self.stats["snapshot_reuse"] += 1
+        return snap
+
+    def store_snapshot(self, repo: str, data: dict):
+        self.snapshots[repo] = {k: data.get(k) for k in ("archived", "stargazers_count", "pushed_at", "fork")}
+        if self.kg is not None:
+            self.kg.store_snapshot(repo, data, self.now)
 
 
 # ---- Perception modules --------------------------------------------------------------
@@ -473,7 +706,7 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
         count = sig.get("comments")
         return Perception("activity", False, {"comment_count": count if isinstance(count, int) else None,
                                               "assigned": assigned, "state": sig.get("state")})
-    claims, maintainer_replies, last_claim = 0, 0, None
+    claims, maintainer_replies, last_claim, award, award_usd = 0, 0, None, False, None
     for c in comments:
         body = str((c or {}).get("body") or "")
         if CLAIM_COMMENT.search(body):
@@ -481,6 +714,10 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
             last_claim = (c or {}).get("created_at") or last_claim
         if (c or {}).get("author_association") in MAINTAINER:
             maintainer_replies += 1
+        if _trusted_comment(c) and AWARD_NOTICE.search(body):
+            award = True
+            amount = re.search(_AMOUNT, CODE_SPAN.sub(" ", body), re.I)
+            award_usd = _usd(amount.group(0)) if amount else award_usd
     return Perception("activity", complete, {
         "comment_count": len(comments),
         "claims": claims,
@@ -488,6 +725,8 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
         "assigned": assigned,
         "state": sig.get("state"),
         "last_claim_at": last_claim,
+        "award_notice": award,
+        "award_usd": award_usd,
     })
 
 
@@ -520,7 +759,7 @@ def perceive_repo(repo: dict | None, now: datetime) -> Perception:
 
 # ---- Neuro-symbolic decision ---------------------------------------------------------
 
-def _score(p: dict, row: dict, now: datetime) -> tuple[float, dict]:
+def _score(p: dict, row: dict, now: datetime, graph: dict | None = None) -> tuple[float, dict]:
     reward = reward_usd(row, p)
     parts = {}
     parts["reward"] = min(1.0, math.log10(reward + 1) / 4.0) if isinstance(reward, (int, float)) and reward > 0 else 0.0
@@ -543,7 +782,9 @@ def _score(p: dict, row: dict, now: datetime) -> tuple[float, dict]:
     else:
         parts["repo_health"] = 0.3
     rail = p["rail"].signals
-    parts["rail_trust"] = 1.0 if rail.get("rail") or rail.get("posted_by_maintainer") else 0.2
+    # Payout history on record for the owner (an award seen, or a person's "paid") is trust like a rail.
+    trusted = rail.get("rail") or rail.get("posted_by_maintainer") or (graph or {}).get("payer_history")
+    parts["rail_trust"] = 1.0 if trusted else 0.2
     parts["scope_clarity"] = 1.0 if p["text"].signals.get("has_acceptance_criteria") else 0.3
     total = sum(WEIGHTS[k] * v for k, v in parts.items())
     return round(total, 3), {k: round(v, 3) for k, v in parts.items()}
@@ -599,13 +840,42 @@ def reward_usd(row: dict, p: dict):
     return p["text"].signals.get("offered_usd")
 
 
-def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None = None) -> list:
+def listing_features(row: dict) -> dict:
+    """Stage-1 features for the learned layer: the words of the title, body and labels plus a few
+    cues. One function serves prediction and training, so the two always see the same features."""
+    sig = row.get("signals") or {}
+    p = {"text": perceive_text(row), "labels": perceive_labels(row), "rail": perceive_rail(row)}
+    usd = reward_usd(row, p)
+    cues = {"rail": p["rail"].signals.get("rail") or "none", "evidence": reward_evidence(p, row),
+            "assoc": str(sig.get("author_association") or "unknown").lower(),
+            "usd": "none" if usd is None else ("<100" if usd < 100 else "<1k" if usd < 1000 else "1k+"),
+            "criteria": bool(p["text"].signals.get("has_acceptance_criteria")),
+            "body": "short" if p["text"].signals.get("body_chars", 0) < 200 else "long"}
+    return learner.hash_features(learner.feature_names(row.get("title"), sig.get("body_excerpt"),
+                                                       sig.get("labels"), cues))
+
+
+def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None = None,
+                    graph: dict | None = None) -> list:
     t, lab, act, prs, repo = (p[m].signals for m in ("text", "labels", "activity", "linked_prs", "repo"))
     m = ISSUE_URL.fullmatch(row.get("url") or "")
     owner, name = (m[1], m[2]) if m else ("", "")
+    g = graph or {}
     vetoes = []
     if owner and owner.lower() in own_owners:
         vetoes.append("own_repository")
+    # A person's own feedback comes first: it outranks every inference below.
+    if g.get("listing_feedback") in ("not_real", "scam"):
+        vetoes.append("you_marked_it_" + g["listing_feedback"])
+    elif g.get("listing_feedback") == "paid":
+        vetoes.append("you_were_paid_for_it")
+    if g.get("flagged_scam"):
+        vetoes.append("owner_marked_scam_by_you")
+    # Knowledge graph, multi-hop: an owner whose other listings asked agents for their instructions is
+    # not trusted anywhere, unless it has paid bounties before (one-off wording is not a pattern).
+    if (g.get("owner_traps", 0) >= OWNER_TRAP_MIN and not g.get("payer_history")
+            and not t.get("agent_secret_request")):
+        vetoes.append("owner_published_agent_traps(%d)" % g["owner_traps"])
     known_rail = bool(p["rail"].signals.get("rail"))
     if name and AGGREGATOR_REPO.search(name) and not known_rail:
         vetoes.append("bounty_aggregator_repo")
@@ -678,9 +948,11 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
         vetoes.append("issue_closed")
     if act.get("assigned"):
         vetoes.append("already_assigned")
+    if act.get("award_notice"):
+        vetoes.append("bounty_already_awarded")
     if repo.get("archived"):
         vetoes.append("archived_repository")
-    if repo.get("days_since_push") is not None and repo["days_since_push"] > 120:
+    if repo.get("days_since_push") is not None and repo["days_since_push"] > DORMANT_DAYS:
         vetoes.append("dormant_repository(%dd)" % repo["days_since_push"])
     reward = reward_usd(row, p)
     if isinstance(reward, (int, float)) and reward >= 5000 and p["repo"].observed and repo.get("stars", 0) < 50:
@@ -719,26 +991,26 @@ def plan_actions(decision: str, row: dict, p: dict) -> list:
 
 
 def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memory_rec: dict | None,
-           population: dict | None = None) -> Decision:
-    vetoes = symbolic_vetoes(p, row, own_owners, population)
-    score, parts = _score(p, row, now)
+           population: dict | None = None, graph: dict | None = None, neural: dict | None = None) -> Decision:
+    vetoes = symbolic_vetoes(p, row, own_owners, population, graph)
+    score, parts = _score(p, row, now, graph)
     coverage = sum(p[m].observed for m in MODALITIES) / len(MODALITIES)
-    confidence = round(0.5 * coverage + 0.5 * (1.0 if vetoes else min(1.0, abs(score - 0.55) * 2 + 0.3)), 3)
+    confidence = round(0.5 * coverage + 0.5 * (1.0 if vetoes else min(1.0, abs(score - PURSUE_AT) * 2 + 0.3)), 3)
     reasons = list(vetoes)
     if vetoes:
         decision = SKIP
-    elif score >= 0.55:
+    elif score >= PURSUE_AT:
         unverified = [m for m in GATE_MODALITIES if not p[m].observed]
         decision = PURSUE_NOW if coverage >= 0.8 and not unverified else NEEDS_HUMAN
-        reasons.append("score %.2f >= 0.55" % score)
+        reasons.append("score %.2f >= %.2f" % (score, PURSUE_AT))
         if unverified:
             reasons.append("unverified gates: " + ", ".join(unverified))
-    elif score >= 0.35:
+    elif score >= WATCH_AT:
         decision = WATCH
         reasons.append("score %.2f in watch band" % score)
     else:
         decision = SKIP
-        reasons.append("score %.2f below 0.35" % score)
+        reasons.append("score %.2f below %.2f" % (score, WATCH_AT))
     if decision in (PURSUE_NOW, NEEDS_HUMAN, WATCH):
         reasons.append("factors " + ", ".join("%s=%.2f" % kv for kv in sorted(parts.items())))
     # Evidence gate: a human's time is only asked for when cash is shown to be on offer, by a stated
@@ -756,6 +1028,13 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
         reasons.append("competition rising (%d -> %d claims since last run)" % (memory_rec["last_claims"], claims))
         if decision == PURSUE_NOW:
             decision = NEEDS_HUMAN
+    # Neuro-symbolic check: the learned layer cannot veto, but a mature model that doubts a PURSUE_NOW
+    # sends it to a person (its wording resembles listings the rules or a person rejected).
+    neural = neural or {}
+    p_offer = neural.get("p_offer")
+    if decision == PURSUE_NOW and neural.get("mature") and p_offer is not None and p_offer < DOUBT_BELOW:
+        decision = NEEDS_HUMAN
+        reasons.append("learned layer doubts this is a paid offer (p_offer %.2f): check it by hand" % p_offer)
     first_seen = memory_rec["first_seen"] if memory_rec else now.isoformat(timespec="seconds")
     return Decision(
         id=row["id"], url=row["url"], title=str(row.get("title") or "")[:200], decision=decision,
@@ -763,64 +1042,147 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
         stage_reached=stage, modalities={m: {"observed": p[m].observed, **p[m].signals} for m in MODALITIES},
         reward_usd=reward_usd(row, p), rail=p["rail"].signals.get("rail"),
         first_seen=first_seen, fresh=memory_rec is None,
+        rules=[v.split("(")[0] for v in vetoes], p_offer=p_offer, graph=dict(graph or {}),
     )
 
 
 # ---- Hierarchical progression ---------------------------------------------------------
 
-def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: set, memory_rec=None,
-             population: dict | None = None) -> Decision:
-    """Stage 1: text/labels/rail (free). Stage 2: current issue state, then activity, then
-    linked PRs (3+ calls; long lists are paginated). Stage 3: repository health (1 call).
-    A symbolic veto stops progression early."""
-    p = {m: Perception(m, False) for m in MODALITIES}
-    p["text"], p["labels"], p["rail"] = perceive_text(row), perceive_labels(row), perceive_rail(row)
-    p["activity"] = perceive_activity(row, None, now)
-    stage = 1
-    if symbolic_vetoes(p, row, own_owners, population) or reader is None or row.get("platform") != "github":
-        return decide(row, p, now, own_owners, stage, memory_rec, population)
-    m = ISSUE_URL.fullmatch(row.get("url") or "")
-    if not m:
-        return decide(row, p, now, own_owners, stage, memory_rec, population)
-    owner, repo, number = m.groups()
-    if reader.remaining() < STAGE2_CALLS:
-        # Not enough budget for a coherent stage 2: decide from stage 1 instead of half-observing.
-        return decide(row, p, now, own_owners, stage, memory_rec, population)
-    base = "/repos/%s/%s" % (owner, repo)
-    try:
-        # Each response is applied to its modality as soon as it arrives, so a budget stop
-        # part-way keeps everything already observed.
-        issue = reader.get("%s/issues/%s" % (base, number))
+STEPS = ("issue", "comments", "timeline", "repo")  # stage 2 = issue, comments, timeline; stage 3 = repo
+
+
+class Evaluation:
+    """One listing's staged evaluation, advanced one evidence step at a time so the recursive search
+    can choose which listing to advance next. Stage 1: text/labels/rail (free). Stage 2: current
+    issue state, then activity, then linked PRs (3+ calls; long lists are paginated). Stage 3:
+    repository health (1 call, or none when working memory already holds the repository). A
+    symbolic veto ends the progression at any step. evaluate() runs every step for one listing."""
+
+    def __init__(self, row: dict, now: datetime, own_owners: set, memory_rec=None, population: dict | None = None,
+                 wm: "WorkingMemory | None" = None, neural: dict | None = None):
+        self.source_row, self.row, self.now, self.own_owners = row, row, now, own_owners
+        self.memory_rec, self.population, self.wm, self.neural = memory_rec, population, wm, dict(neural or {})
+        self.p = {m: Perception(m, False) for m in MODALITIES}
+        self._perceive_text()
+        self.p["activity"] = perceive_activity(row, None, now)
+        self.stage, self.steps_done, self.calls, self.last_step = 1, 0, 0, None
+        m = ISSUE_URL.fullmatch(row.get("url") or "")
+        self.owner, self.name, self.number = m.groups() if m else (None, None, None)
+        self.repo = (self.owner + "/" + self.name).lower() if m else None
+        self.graph = wm.signals(row) if wm is not None else {}
+        self.apply_memory()
+        self.done = bool(self.vetoes()) or row.get("platform") != "github" or m is None
+
+    @property
+    def started(self) -> bool:
+        return self.steps_done > 0
+
+    def _perceive_text(self, extra: str = ""):
+        """extra: stage-2 comments by maintainers or bounty bots."""
+        self.p["text"], self.p["labels"] = perceive_text(self.row, extra), perceive_labels(self.row)
+        self.p["rail"] = perceive_rail(self.row, extra)
+
+    def vetoes(self) -> list:
+        return symbolic_vetoes(self.p, self.row, self.own_owners, self.population, self.graph)
+
+    def decision(self) -> Decision:
+        return decide(self.row, self.p, self.now, self.own_owners, self.stage, self.memory_rec, self.population,
+                      self.graph, self.neural)
+
+    def refresh_knowledge(self) -> bool:
+        """Re-read the graph signals (a sibling may have taught working memory something). True if
+        this ends the listing."""
+        if self.wm is None or self.done:
+            return False
+        self.graph = self.wm.signals(self.source_row)
+        self.apply_memory()
+        if self.vetoes():
+            self.done = True
+        return self.done
+
+    def apply_memory(self) -> bool:
+        """Page in a repository snapshot that working memory already holds when it alone ends the
+        listing (archived, or no push for DORMANT_DAYS): no API call is spent on it. Other repository
+        facts wait for stage 3, after comments may have revealed a payout platform."""
+        if self.wm is None or self.repo is None or self.p["repo"].observed:
+            return False
+        snap = self.wm.snapshot(self.repo)
+        if snap is None:
+            return False
+        rp = perceive_repo(snap, self.now)
+        if rp.signals.get("archived") or (rp.signals.get("days_since_push") or 0) > DORMANT_DAYS:
+            self.p["repo"] = rp
+            return True
+        return False
+
+    def step(self, reader) -> int:
+        """Advance one evidence step; returns the API calls it spent."""
+        if self.done:
+            return 0
+        if self.steps_done == 0 and reader.remaining() < STAGE2_CALLS:
+            # Not enough budget for a coherent stage 2: decide from stage 1 instead of half-observing.
+            self.done = True
+            return 0
+        used = reader.used
+        self.last_step = STEPS[self.steps_done]
+        try:
+            getattr(self, "_step_" + self.last_step)(reader)
+            self.steps_done += 1
+        except BudgetExhausted:
+            self.done = True
+        if self.steps_done >= len(STEPS) or self.vetoes():
+            self.done = True
+        spent = reader.used - used
+        self.calls += spent
+        return spent
+
+    @property
+    def _base(self) -> str:
+        return "/repos/%s/%s" % (self.owner, self.name)
+
+    def _step_issue(self, reader):
+        # Each response is applied to its modality as soon as it arrives, so a budget stop part-way
+        # keeps everything already observed.
+        issue = reader.get("%s/issues/%s" % (self._base, self.number))
         if isinstance(issue, dict):
-            row = refresh_row(row, issue)
-            p["text"], p["labels"], p["rail"] = perceive_text(row), perceive_labels(row), perceive_rail(row)
-            p["activity"] = perceive_activity(row, None, now)
-        stage = 2
-        if symbolic_vetoes(p, row, own_owners, population):
-            return decide(row, p, now, own_owners, stage, memory_rec, population)
-        count = (row.get("signals") or {}).get("comments")
-        comments, complete = get_list(reader, "%s/issues/%s/comments" % (base, number),
+            self.row = refresh_row(self.row, issue)
+            self._perceive_text()
+            self.p["activity"] = perceive_activity(self.row, None, self.now)
+        self.stage = 2
+
+    def _step_comments(self, reader):
+        count = (self.row.get("signals") or {}).get("comments")
+        comments, complete = get_list(reader, "%s/issues/%s/comments" % (self._base, self.number),
                                       count if isinstance(count, int) else None)
         if comments is not None:
-            p["activity"] = perceive_activity(row, comments, now, complete)
-            p["activity"].signals["comments_read"] = True
+            self.p["activity"] = perceive_activity(self.row, comments, self.now, complete)
+            self.p["activity"].signals["comments_read"] = True
             # Only the maintainers' and bounty bots' comments can state the listing's amount or rail;
             # anyone else's "$500 bounty" is a request or a claim, not an offer.
             extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments if _trusted_comment(c))
-            p["rail"] = perceive_rail(row, extra)
-            p["text"] = perceive_text(row, extra)
-        if symbolic_vetoes(p, row, own_owners, population):
-            return decide(row, p, now, own_owners, stage, memory_rec, population)
-        timeline, complete = get_list(reader, "%s/issues/%s/timeline" % (base, number))
+            self._perceive_text(extra)
+
+    def _step_timeline(self, reader):
+        timeline, complete = get_list(reader, "%s/issues/%s/timeline" % (self._base, self.number))
         if timeline is not None:
-            p["linked_prs"] = perceive_linked_prs(timeline, complete)
-        if symbolic_vetoes(p, row, own_owners, population):
-            return decide(row, p, now, own_owners, stage, memory_rec, population)
-        p["repo"] = perceive_repo(reader.get(base), now)
-        stage = 3
-    except BudgetExhausted:
-        pass
-    return decide(row, p, now, own_owners, stage, memory_rec, population)
+            self.p["linked_prs"] = perceive_linked_prs(timeline, complete)
+
+    def _step_repo(self, reader):
+        snap = self.wm.snapshot(self.repo) if self.wm is not None else None
+        if snap is None:
+            snap = reader.get(self._base)
+            if isinstance(snap, dict) and self.wm is not None:
+                self.wm.store_snapshot(self.repo, snap)
+        self.p["repo"] = perceive_repo(snap, self.now)
+        self.stage = 3
+
+
+def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: set, memory_rec=None,
+             population: dict | None = None, wm: "WorkingMemory | None" = None, neural: dict | None = None) -> Decision:
+    ev = Evaluation(row, now, own_owners, memory_rec, population, wm, neural)
+    while reader is not None and not ev.done:
+        ev.step(reader)
+    return ev.decision()
 
 
 STAGE2_CALLS = 3  # issue refresh + first page of comments + first page of timeline
@@ -858,10 +1220,15 @@ def refresh_row(row: dict, issue: dict) -> dict:
     return out
 
 
+SEARCH_VALUE = {PURSUE_NOW: 0.9, NEEDS_HUMAN: 0.6, WATCH: 0.35, SKIP: 0.15}
+
+
 def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set, now: datetime | None = None,
-        max_enrich: int = 40, enrich_seconds: float | None = None, commit: bool = True) -> dict:
-    """commit=False leaves memory uncommitted so the caller can commit only after the
-    reports are published; otherwise a warning (rising competition) could be consumed unseen."""
+        max_enrich: int = 40, enrich_seconds: float | None = None, commit: bool = True,
+        feedback: list | None = None) -> dict:
+    """One cognitive cycle over a scan. commit=False leaves memory uncommitted so the caller can
+    commit only after the reports are published; otherwise a warning (rising competition) could be
+    consumed unseen. feedback: validated entries (rhns.feedback), learned before anything is decided."""
     if not isinstance(scan, dict) or not isinstance(scan.get("top"), list):
         raise ValueError("scan JSON must contain a top array")
     now = now or datetime.now(timezone.utc)
@@ -874,16 +1241,32 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     # returns (they aged out of the search window) are re-evaluated instead of forgotten.
     rechecks = memory.pending({r["id"] for r in rows}, now)
     rows = rows + rechecks
-    # Spend enrichment budget on the most promising listings first (stage-1 score).
-    pre = []
+    # Recursion over outcomes: a person's feedback is learned before anything is decided.
+    feedback_stats = memory.ingest_feedback(feedback or [], now)
+    model = memory.model()
+    mature = model.mature()
+    wm = WorkingMemory(memory.graph, now)
+    # Agent traps in this scan are shared before any listing is judged, so an owner's trap listings
+    # count against its other listings whatever order they come in.
     for r in rows:
-        d = evaluate(r, None, now, own_owners, memory.recall(r["id"]), population)
-        pre.append((d, r))
-    pre.sort(key=lambda dr: (dr[0].decision == SKIP and not dr[0].modalities["text"].get("awaits_comment_evidence"),
-                             -dr[0].score))
-    decisions, enriched, deadline_hit = [], 0, False
+        m = ISSUE_URL.fullmatch(r["url"])
+        if m and perceive_text(r).signals.get("agent_secret_request"):
+            wm.note_trap(m[1], r["id"])
+    # Perception (stage 1, free), retrieval from long-term memory, rules and the learned layer.
+    evaluations = []
+    for r in rows:
+        features = listing_features(r)
+        ev = Evaluation(r, now, own_owners, memory.recall(r["id"]), population, wm,
+                        {"p_offer": round(model.predict(features), 3), "mature": mature})
+        ev.features, ev.initial = features, None
+        ev.initial = ev.decision()
+        evaluations.append(ev)
+    # Spend enrichment budget on the most promising listings first (stage-1 decision and score).
+    evaluations.sort(key=lambda ev: (ev.initial.decision == SKIP and not ev.initial.modalities["text"].get(
+        "awaits_comment_evidence"), -ev.initial.score))
 
-    def worth_enriching(d, r):
+    def worth_enriching(ev):
+        d = ev.initial
         if d.decision != SKIP:
             return True
         # Found via a bounty bot's comment: a low stage-1 score may only mean the evidence
@@ -891,20 +1274,59 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         awaiting = d.modalities["text"].get("awaits_comment_evidence")
         return bool(awaiting) and bool(d.reasons) and d.reasons[0].startswith("score ")
 
+    candidates = [ev for ev in evaluations if not ev.done and worth_enriching(ev)] if reader is not None else []
+    by_repo, by_owner = {}, {}
+    for ev in candidates:
+        by_repo.setdefault(ev.repo, []).append(ev)
+        by_owner.setdefault(ev.owner.lower(), []).append(ev)
+
+    def priority(ev) -> float:
+        """Expected value of finishing this listing's evidence, with a bonus for finishing a started one."""
+        d = ev.decision()
+        usd = d.reward_usd
+        value = SEARCH_VALUE[d.decision] * (0.4 if usd is None else 0.25 + 0.75 * min(1.0, math.log10(usd + 1) / 4.0))
+        if ev.graph.get("payer_history"):
+            value *= 1.3
+        if ev.graph.get("repo_noise"):
+            value *= 0.7
+        if ev.neural.get("mature"):
+            value *= 0.5 + ev.neural["p_offer"]
+        left = (len(STEPS) - ev.steps_done) / len(STEPS)
+        return value * (0.5 + 0.5 * left) + (0.25 if ev.started else 0.0)
+
+    def backup(ev, spent):
+        """Back up what one step learned: its cost and outcome to procedural memory, and repository or
+        owner facts to the siblings that have not started yet, which may end without an API call."""
+        if ev.last_step:
+            memory.procedural.step(ev.last_step, spent, ev.done and bool(ev.vetoes()))
+        news = ev.last_step == "repo" and ev.p["repo"].observed
+        if ev.p["text"].signals.get("agent_secret_request") and wm.note_trap(ev.owner, ev.source_row["id"]):
+            news = True
+        if news:
+            for sib in by_repo.get(ev.repo, []) + by_owner.get(ev.owner.lower(), []):
+                if sib is not ev and not sib.started and sib.refresh_knowledge():
+                    wm.stats["ended_from_memory"] += 1
+
     deadline = None if enrich_seconds is None else time.monotonic() + enrich_seconds
-    for d, r in pre:
-        if worth_enriching(d, r) and reader is not None and r.get("platform") == "github" and enriched < max_enrich:
-            if deadline is not None and time.monotonic() >= deadline:
-                deadline_hit = True
-            else:
-                enriched += 1
-                d = evaluate(r, reader, now, own_owners, memory.recall(r["id"]), population)
-        memory.remember(d, d.modalities["activity"].get("claims"), at, r)
+    sstats = search.best_first(candidates, reader, max_started=max_enrich, start_cost=STAGE2_CALLS,
+                               priority=priority, deadline=deadline, on_step=backup) if candidates else {
+        "candidates": 0, "expansions": 0, "started": 0, "deadline_hit": False}
+    enriched, deadline_hit = sstats["started"], sstats["deadline_hit"]
+    decisions, by_id = [], {}
+    for ev in evaluations:
+        d = ev.decision()
+        memory.remember(d, d.modalities["activity"].get("claims"), at, ev.source_row)
         decisions.append(d)
+        by_id[ev.source_row["id"]] = d
+    # System 2: explicit checks for each listing that asks for a person.
+    for d in decisions:
+        if d.decision != SKIP:
+            d.deliberation = deliberation.deliberate(d.as_dict(), d.graph, PURSUE_AT)
     noise = noise_repositories(decisions, {r["id"] for r in rows} - {r["id"] for r in rechecks})
     memory.exclude_repos(noise, now)
-    if commit:
-        memory.commit()
+    # Learn and consolidate: episodic -> declarative and procedural memory; then forget what is stale.
+    learning = consolidate(memory, evaluations, by_id, now)
+    forgotten = memory.forget(now)
     decisions.sort(key=lambda d: (DECISION_ORDER[d.decision], -d.score))
     counts = {k: sum(d.decision == k for d in decisions) for k in DECISION_ORDER}
     skip_reasons = {}
@@ -913,9 +1335,10 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
             key = "low_score" if d.reasons[0].startswith("score ") else d.reasons[0].split("(")[0]
             skip_reasons[key] = skip_reasons.get(key, 0) + 1
     actionable = [d for d in decisions if d.decision != SKIP]
+    procedural = memory.procedural.report()
     audit = {
         "listings_in": len(rows),
-        "security_programs_not_scored": len(all_rows) - len(rows),
+        "security_programs_not_scored": len(all_rows) - len(rows) + len(rechecks),
         "enriched_with_api": enriched,
         "rechecked_from_memory": len(rechecks),
         "enrichment_stopped_by_deadline": deadline_hit,
@@ -927,20 +1350,48 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         "discovery": discovery_yield(rows, decisions, scan.get("query_stats")),
         "excluded_from_discovery": [r for r in (scan.get("excluded_repos") if isinstance(scan.get("excluded_repos"), list)
                                                 else []) if isinstance(r, str)][:20],
+        "search": {**sstats, **wm.stats},
+        "memory": {**memory.size(), "forgotten": forgotten},
+        "learning": {"model": learning["model"], "trained_on_this_run": learning["trained_on"],
+                     "feedback": feedback_stats, "calibration": memory.calibration(),
+                     "doubted_by_learned_layer": sum(any(r.startswith("learned layer doubts") for r in d.reasons)
+                                                     for d in decisions),
+                     "possible_over_vetoes": learning["possible_over_vetoes"]},
+        "procedural": procedural,
         "reflection": _reflect(counts, rows, reader, enriched) + (
             ["Enrichment deadline reached; remaining listings were decided from stage 1 only."] if deadline_hit else []),
     }
     audit["reflection"] += ["Discovery query %s returned no results: check its syntax or retire it." % q
                             for q, s in audit["discovery"].items() if s.get("total_count") == 0]
-    traps = sum("agent_prompt_injection" in d.reasons for d in decisions)
+    traps = sum("agent_prompt_injection" in d.rules for d in decisions)
     if traps:
         audit["reflection"].append(
             "%d listing(s) asked the solver to disclose its instructions or environment (a trap for AI agents): "
             "vetoed, and their repositories are left out of discovery." % traps)
+    owner_traps = sum("owner_published_agent_traps" in d.rules for d in decisions)
+    if owner_traps:
+        audit["reflection"].append("%d listing(s) vetoed because their owner published agent traps elsewhere."
+                                   % owner_traps)
+    if feedback_stats["new"]:
+        audit["reflection"].append("Learned from %d new feedback line(s)." % feedback_stats["new"])
+    if procedural["rules_to_review"]:
+        audit["reflection"].append("Your feedback contradicts these rules more often than it confirms them; review: "
+                                   + ", ".join(procedural["rules_to_review"]) + ".")
+    if learning["possible_over_vetoes"]:
+        audit["reflection"].append("The learned layer reads %d vetoed listing(s) as genuine offers; check the "
+                                   "possible over-vetoes." % len(learning["possible_over_vetoes"]))
+    episode = {"listings_in": len(rows), "noise_ratio": audit["noise_ratio"], "actionable": len(actionable),
+               "api_requests_used": audit["api_requests_used"], "counts": counts}
+    audit["reflection"] += memory.episodes.drift(episode, memory.episodes.recent(at))
+    memory.episodes.record(at, episode)
+    if commit:
+        memory.commit()
     return {
         "generated_at": at,
         "source_scan_at": scan.get("scanned_at"),
-        "architecture": "RHNS: multimodal perception -> hierarchical gates -> neuro-symbolic decision -> actions -> self-audit",
+        "architecture": ("RHNS cognitive cycle: perceive -> retrieve (episodic memory, knowledge graph) -> "
+                         "symbolic rules -> learned layer -> recursive evidence search -> decide -> deliberate -> "
+                         "act -> learn and consolidate -> reflect"),
         "decision_counts": counts,
         "fresh_actionable": [d.id for d in actionable if d.fresh],
         "decisions": [d.as_dict() for d in decisions],
@@ -950,6 +1401,82 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         "safety": "Read-only. No comments, claims, PRs, submissions or payments were made. A human acts on each proposal.",
         "verified_earnings_usd": 0.0,
     }
+
+
+# Rules whose veto says the listing is no paid offer at all: negatives for the learned layer.
+NOT_AN_OFFER = frozenset((
+    "you_marked_it_not_real", "you_marked_it_scam", "owner_marked_scam_by_you", "owner_published_agent_traps",
+    "bounty_aggregator_repo", "bulk_listing_repo", "bulk_listing_owner", "mirrored_listing", "bot_trap_repository",
+    "agent_prompt_injection", "bounty_requested_not_offered", "mirror_of_external_issue",
+    "claim_or_submission_not_offer", "news_feed_item", "relayed_bounty_notice", "security_report_already_filed",
+    "platform_test_fixture", "amount_stated_by_non_maintainer", "bounty_is_code_subject", "conflicting_payout_rails",
+    "not_a_bounty_task", "non_cash_reward", "solicits_wallet_or_fees", "no_stated_cash_reward",
+    "implausible_reward_for_repo_size"))
+# Rules that only say an offer is taken or gone: with an amount or a payout platform it was genuine.
+OFFER_TAKEN = frozenset(("issue_closed", "already_assigned", "crowded", "open_pr_exists", "dormant_repository",
+                         "archived_repository", "bounty_already_awarded", "you_were_paid_for_it"))
+# Content rules the learned layer may question (a person's own verdicts are never second-guessed).
+REVIEWABLE = NOT_AN_OFFER - {"you_marked_it_not_real", "you_marked_it_scam", "owner_marked_scam_by_you"}
+
+
+def weak_label(d: Decision, evidence: str):
+    """The rules' verdict as a training label: 0 = not an offer, 1 = a genuine offer, None = unclear."""
+    rules = set(d.rules)
+    if rules & NOT_AN_OFFER:
+        return 0
+    if evidence in ("cash", "rail") and (d.decision != SKIP or (rules and rules <= OFFER_TAKEN)):
+        return 1
+    return None
+
+
+def consolidate(memory: Memory, evaluations: list, decisions: dict, now: datetime) -> dict:
+    """End of run: episodic observations become knowledge-graph facts and procedural statistics,
+    and the learned layer trains on the rules' verdicts (each listing once per label)."""
+    at = now.isoformat(timespec="seconds")
+    kg, model = memory.graph, memory.model()
+    examples, over_vetoes = [], []
+    for ev in evaluations:
+        d = decisions[ev.source_row["id"]]
+        rules = set(d.rules)
+        memory.procedural.fired(rules, at)
+        if ev.repo is not None:
+            o, r, lst = owner_node(ev.owner), repo_node(ev.repo), listing_node(d.id)
+            for node, kind in ((o, "owner"), (r, "repo"), (lst, "listing")):
+                kg.node(node, kind, now)
+            kg.edge(o, "owns", r, now)
+            kg.edge(r, "lists", lst, now)
+            if d.rail:
+                kg.node(rail_node(d.rail), "rail", now)
+                kg.edge(lst, "pays_via", rail_node(d.rail), now)
+            body = str((ev.row.get("signals") or {}).get("body_excerpt") or "")
+            for ref in sorted({(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {ev.repo}):
+                kg.edge(lst, "references", repo_node(ref), now)
+            if "agent_prompt_injection" in rules:
+                for entity in (r, o):
+                    kg.fact(entity, "agent_trap", d.id, now, ttl_days=90)
+            if rules & set(POPULATION_VETOES):
+                kg.fact(r, "noise", d.id, now, ttl_days=30)
+            if reward_evidence(ev.p, ev.row) == "cash" and not rules & NOT_AN_OFFER:
+                for entity in (r, o):
+                    kg.fact(entity, "cash_offer", d.id, now, d.reward_usd or 0.0, ttl_days=60)
+            act = ev.p["activity"].signals
+            if act.get("award_notice"):
+                for entity in (r, o):
+                    kg.fact(entity, "awarded", d.id, now, act.get("award_usd") or 0.0, ttl_days=365)
+        y = weak_label(d, reward_evidence(ev.p, ev.row))
+        if y is not None:
+            label, source = memory.trained_label(d.id)
+            if source != "feedback" and label != y:  # a person's label is never overwritten by a rule's
+                examples.append((ev.features, y, 1.0))
+                memory.mark_trained(d.id, y, "rules", at)
+        if ev.neural.get("mature") and d.p_offer is not None and d.p_offer >= OVER_VETO_ABOVE and rules & REVIEWABLE:
+            rule = next(x for x in d.rules if x in REVIEWABLE)
+            memory.procedural.disagreement(rule)
+            over_vetoes.append({"id": d.id, "title": d.title[:120], "rule": rule, "p_offer": d.p_offer})
+    if examples:
+        model.fit(examples)
+    memory.save_model(model)
+    return {"trained_on": len(examples), "possible_over_vetoes": over_vetoes[:5], "model": model.describe()}
 
 
 # Vetoes that describe the repository rather than one listing.
@@ -1051,7 +1578,14 @@ def markdown(result: dict) -> str:
                 lines.append("### " + _cell(d["title"]))
             lines.append("Reward %s · score %.2f · confidence %.2f · rail %s%s" % (
                 reward, d["score"], d["confidence"], d["rail"] or "unknown", " · **new**" if d["fresh"] else ""))
-            lines += ["", "Why: " + "; ".join(_cell(r) for r in d["reasons"]), "", "Next actions:"]
+            lines += ["", "Why: " + "; ".join(_cell(r) for r in d["reasons"])]
+            delib = d.get("deliberation") or {}
+            if delib.get("checks"):
+                lines += ["", "Checks:"] + ["- %s: **%s** (%s)" % (c["check"], c["verdict"], _cell(c["evidence"]))
+                                            for c in delib["checks"]]
+                if delib.get("what_if"):
+                    lines += ["", "What could change this: " + " ".join(delib["what_if"])]
+            lines += ["", "Next actions:"]
             lines += ["%d. %s" % (i, a) for i, a in enumerate(d["actions"], 1)] + [""]
     audit = result["self_audit"]
     lines += ["## Self-audit", "",
@@ -1061,7 +1595,46 @@ def markdown(result: dict) -> str:
     lines += ["- " + n for n in audit["reflection"]]
     lines += _discovery_lines(audit.get("discovery") or {}, audit.get("excluded_from_discovery") or [],
                               (result.get("discovery_feedback") or {}).get("exclude_repos") or [])
+    lines += _cognition_lines(audit)
+    packets = (result.get("motor") or {}).get("work_packets")
+    if packets:
+        lines += ["", "Work packets written for %d listing(s): %s" % (len(packets), ", ".join(_cell(n) for n in packets))]
     return "\n".join(lines) + "\n"
+
+
+def _cognition_lines(audit: dict) -> list:
+    """Memory, learning and search: what the engine kept, learned and spent this run."""
+    mem, learn, srch = audit.get("memory") or {}, audit.get("learning") or {}, audit.get("search") or {}
+    if not mem and not learn:
+        return []
+    model, fb, cal = learn.get("model") or {}, learn.get("feedback") or {}, learn.get("calibration") or {}
+    forgot = mem.get("forgotten") or {}
+    lines = ["", "### Memory and learning", "",
+             "- Knowledge graph: %d nodes, %d facts · %d listing(s) and %d earlier run(s) in memory%s" % (
+                 mem.get("graph_nodes", 0), mem.get("graph_facts", 0), mem.get("listings", 0), mem.get("episodes", 0),
+                 (" · forgot " + ", ".join("%d %s" % (v, k.replace("_", " ")) for k, v in sorted(forgot.items())))
+                 if forgot else ""),
+             "- Learned layer: %d examples (%d offers, %d not offers), %s; trained on %d listing(s) this run" % (
+                 model.get("examples", 0), model.get("positives", 0), model.get("negatives", 0),
+                 "mature, so it may send a PURSUE_NOW to a person" if model.get("mature")
+                 else "still learning, so it does not change decisions yet", learn.get("trained_on_this_run", 0)),
+             "- Feedback: %d new, %d in total%s" % (
+                 fb.get("new", 0), fb.get("total", 0),
+                 " · %d of %d listings sent to you were real" % (cal["sent_and_real"], cal["sent_to_person"])
+                 if cal.get("sent_to_person") else ""),
+             "- Evidence search: %d step(s) over %d listing(s) · %d repository read(s) reused · "
+             "%d listing(s) ended from memory" % (srch.get("expansions", 0), srch.get("started", 0),
+                                                  srch.get("snapshot_reuse", 0), srch.get("ended_from_memory", 0))]
+    if fb.get("errors"):
+        lines.append("- Feedback lines ignored: " + "; ".join(_cell(e) for e in fb["errors"][:3]))
+    for o in learn.get("possible_over_vetoes") or []:
+        lines.append("- Possible over-veto (%s, p_offer %.2f): %s" % (_cell(o["rule"]), o["p_offer"], _cell(o["title"])))
+    return lines
+
+
+def _issue_link(d: dict) -> str:
+    url = str(d.get("url") or "")
+    return "[open the issue](%s)" % url if ISSUE_URL.fullmatch(url) else "no verified GitHub issue link"
 
 
 def _discovery_lines(discovery: dict, excluded: list, next_excluded: list) -> list:
@@ -1085,7 +1658,27 @@ def _discovery_lines(discovery: dict, excluded: list, next_excluded: list) -> li
     return lines
 
 
+def feedback_main(argv) -> dict:
+    ap = argparse.ArgumentParser(prog="opportunity_engine.py feedback",
+                                 description="Record what happened with a listing, so the engine learns from it.")
+    ap.add_argument("--file", default=str(Path(__file__).with_name("opportunity_feedback.jsonl")))
+    ap.add_argument("--id", required=True, help="listing id (github:owner/repo/issues/N) or the issue URL")
+    ap.add_argument("--outcome", required=True, choices=feedback_io.OUTCOMES)
+    ap.add_argument("--usd", type=float, help="amount paid, for outcome paid")
+    ap.add_argument("--note")
+    args = ap.parse_args(argv)
+    try:
+        entry = feedback_io.append(args.file, args.id, args.outcome, args.usd, args.note)
+    except ValueError as exc:
+        ap.error(str(exc))
+    print(json.dumps(entry, ensure_ascii=False))
+    return entry
+
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["feedback"]:
+        return feedback_main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--input", required=True, help="bounty_hunter scan JSON")
     ap.add_argument("--output-dir", required=True)
@@ -1096,6 +1689,8 @@ def main(argv=None):
                     help="stop API enrichment after this many seconds; the rest is decided from stage 1")
     ap.add_argument("--offline", action="store_true", help="text/labels only, no API calls")
     ap.add_argument("--own-owner", action="append", default=[], help="GitHub owner(s) to exclude (your own repos)")
+    ap.add_argument("--feedback", help="JSONL outcomes file (crypto/opportunity_feedback.jsonl), learned before deciding")
+    ap.add_argument("--packets-dir", help="write a work packet for each listing that asks for a person")
     args = ap.parse_args(argv)
     scan = json.loads(Path(args.input).read_text(encoding="utf-8"))
     token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
@@ -1103,10 +1698,16 @@ def main(argv=None):
     owners = {o.lower() for o in args.own_owner}
     if os.getenv("GITHUB_REPOSITORY_OWNER"):
         owners.add(os.environ["GITHUB_REPOSITORY_OWNER"].lower())
+    entries, feedback_errors = feedback_io.load(args.feedback) if args.feedback else ([], [])
+    for err in feedback_errors:
+        print("WARNING: feedback " + err, file=sys.stderr)
     memory = Memory(args.memory)
     try:
         result = run(scan, reader, memory, owners, max_enrich=args.max_enrich, enrich_seconds=args.enrich_seconds,
-                     commit=False)
+                     commit=False, feedback=entries)
+        result["self_audit"]["learning"]["feedback"]["errors"] = feedback_errors[:10]
+        if args.packets_dir:
+            result["motor"] = {"work_packets": motor.write_packets(result["decisions"], args.packets_dir, _cell, _issue_link)}
         out = Path(args.output_dir)
         out.mkdir(parents=True, exist_ok=True)
         (out / "opportunity-decisions.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n",

@@ -4,17 +4,30 @@
 It follows the Recursive, Hierarchical, Neuro-Symbolic (RHNS) architecture described in
 `ai-business-platform/projects/ai-business-platform/docs/architecture/neuro-symbolic-reasoning-systems.md`.
 
-## Pipeline
+## Architecture
 
-| RHNS layer | What it does here |
-|---|---|
-| Perception (multimodal) | Six modalities per listing: **text**, **labels**, **activity** (comments, claim comments such as `/attempt` or `/opire try`, maintainer replies), **linked PRs** (issue timeline), **repo health** (archived, stars, last push) and **payment rail** (Algora, Opire, Drips Wave, Expensify/Upwork, Polar, Gitcoin, IssueHunt, maintainer-posted). |
-| Hierarchical progression | Stage 1 uses only the free search data. Stage 2 re-reads the issue's current state (closed or newly assigned issues stop here), then comments, then the timeline, following pagination (3+ API calls; a listing only starts stage 2 if the budget covers it, and each response is used as soon as it arrives). Stage 3 reads the repository (1 call). A rule veto at any stage stops progression, so the API budget goes to listings that survived the cheaper stages. Enrichment stops after `--enrich-seconds` (default 240) so the job stays inside its timeout. |
-| Symbolic rules | Hard vetoes: own repository, noise titles (digests, trackers, boards), non-cash rewards (RTC, points), wallet or fee solicitation, no stated cash reward, blocked labels, an open PR, 4+ claims, already assigned, archived or dormant (>120 days) repository, $5k+ reward on a repo with <50 stars, repo with <10 stars and no known rail, repos named like bounty aggregators, repos posting 6+ listings in one scan, owners spreading 6+ listings over several repos with no amount stated, titles mirrored across repos, token-denominated rewards such as `[50 JNZ]`. Listings where "bounty" is the topic rather than an offer are vetoed too: claims and submissions (`Claiming…`, `I would like to claim…`), RSS/news items, bug reports about bounty software (`create_bounty`), relayed notices of another platform's bounty (`new AIBTC bounty:`), trackers for security reports already filed privately, bounty platforms' own test listings (`(preprod)`, `e2e` repos), and amounts quoted by someone outside the project with no bounty label, payout platform or maintainer/bot comment behind them. Two hard vetoes apply whatever the reward, rail or score: **agent traps**, listings that ask the solver to disclose its own instructions, system prompt, session context or machine paths, or are labelled "agents only" (the second live run on 2026-12-15 found 20 such "$3k–$9k" listings dressed as Algora bounties); and **funding requests** ("Would you fund a $50 bounty…", "Bounty scope request"). |
-| Sub-symbolic scoring | A bounded weighted score: reward (25%), freshness (20%), low competition (25%), repo health (15%), rail trust (10%), scope clarity (5%). The weights are explicit constants; there is no trained model. |
-| Working memory | `memory/opportunity-memory.sqlite3`, persisted between CI runs through the Actions cache. It flags listings seen for the first time and competition rising since the last run. Pending listings (WATCH, NEEDS_HUMAN, PURSUE_NOW, up to 45 days old) are re-checked even after they age out of the search window. Memory is committed only when a run completes, and CI saves it only after a successful engine step. |
-| Procedural execution | Every non-skip decision carries numbered next actions: read the rules, the rail-specific claim step, then build or verify. |
-| Metacognition | Confidence reflects how many modalities were observed. A strong score with low coverage becomes **NEEDS_HUMAN** instead of **PURSUE_NOW**. A run-level self-audit reports noise ratio, API use, top skip reasons and reflections. |
+Each run is one cognitive cycle:
+
+**perceive → retrieve (episodic memory, knowledge graph) → symbolic rules → learned layer → recursive evidence
+search → decide → deliberate → act → learn and consolidate → reflect.**
+
+The table maps every part of the RHNS architecture document to the code that implements it.
+
+| RHNS component | Where | What it does here |
+|---|---|---|
+| Perception (multimodal) | `perceive_*` in `crypto/opportunity_engine.py` | Six modalities per listing: **text**, **labels**, **activity** (comments, claim comments such as `/attempt` or `/opire try`, maintainer replies, award notices from bounty bots), **linked PRs** (issue timeline), **repo health** (archived, stars, last push) and **payment rail** (Algora, Opire, Drips Wave, Expensify/Upwork, Polar, Gitcoin, IssueHunt, maintainer-posted). |
+| Working memory | `WorkingMemory` | Holds what the current run is reasoning about: graph facts paged in for each owner and repository under evaluation, repository reads shared by sibling listings, and agent traps found during this run. Lives for one run only. |
+| Declarative memory (GraphRAG-style) | `crypto/rhns/graph.py` | A knowledge graph of owners, repositories, listings and payout rails (`owns`, `lists`, `pays_via`, `references`), with facts that expire: agent traps (90 days), noise (30), cash offers (60), awards seen in comments (365), and your feedback (paid 730 days, the rest 365). Rules and search read it, so one run's evidence informs the next. |
+| Episodic memory | `listing_memory`, `crypto/rhns/episodes.py` | Every listing's last decision, claims, rules, score and p_offer, and a log of each run (listings, noise ratio, actionable count, API use). |
+| Procedural memory | `crypto/rhns/procedural.py` | How often each rule fires, how often your feedback confirms or contradicts it, and what each evidence step costs and how often it ends a listing. |
+| Symbolic rules | `symbolic_vetoes` | Hard vetoes, listed below. Graph rules add: an owner with 2 or more agent-trap listings and no payment history is vetoed everywhere, including in the same scan; an owner you marked as a scam is vetoed; a listing you marked `not_real` or `scam` is vetoed; a bounty a bot already awarded is vetoed. An owner with awards or payments on record gets full rail trust. |
+| Sub-symbolic scoring | `_score` | A bounded weighted score: reward (25%), freshness (20%), low competition (25%), repo health (15%), rail trust (10%), scope clarity (5%). The weights are explicit constants. |
+| Learned layer (neural component) | `crypto/rhns/learner.py` | An online logistic model over hashed words of the title, body and labels. It estimates **p_offer**, the probability that a listing is a genuine paid offer, and trains on the rules' verdicts and, weighted 5 times higher, on your feedback. It may only add doubt, never remove a veto: see below. |
+| Recursive evidence search (LATS-style) | `crypto/rhns/search.py`, `Evaluation` | Best-first search over listings. Each expansion reads one more piece of evidence (issue state, comments, timeline, repository) and re-decides the listing. Priority is the current decision's value × reward utility × graph priors (proven payer ×1.3, noisy repository ×0.7, mature learned layer ×(0.5 + p_offer)) × the share of evidence still unread, plus a bonus to finish listings already started. What a step learns is backed up: a repository read or an agent trap ends sibling listings without their own API calls. A rule veto stops a listing at once, so the budget goes to listings that survived the cheaper steps. A listing only starts if the budget covers its first steps, and search stops after `--enrich-seconds` (default 240). |
+| Hierarchical memory (MemGPT-style) | `Memory` | Three tiers: working memory (this run), recall memory (listing memory and the episode log in SQLite) and archival memory (graph facts). Facts are paged into working memory when a listing needs them. Bounded by forgetting rules, listed below. |
+| System 2 deliberation | `crypto/rhns/deliberation.py` | Every listing that asks for a person gets slow, explicit checks: cash on offer, open and unassigned, competition, will the payer pay, safe to work on, clear scope. Each has a verdict and its evidence. The pass also states the main doubt and what unobserved evidence would change the decision. It makes no API calls and never changes a decision. |
+| Motor functions | `crypto/rhns/motor.py` | Numbered next actions per decision, and a work packet (Markdown file) for each PURSUE_NOW and NEEDS_HUMAN listing, at most 10 per run, with links, checks, actions and guardrails. The engine's only effectors are read-only API calls and local files. |
+| Metacognition | `_reflect`, `Episodes.drift`, `Memory.calibration` | Confidence reflects how many modalities were observed; a strong score with low coverage becomes **NEEDS_HUMAN**. The self-audit reports noise, API use, skip reasons, search and memory statistics. It flags drift against the median of the last 3+ runs, rules your feedback contradicts, and vetoes the learned layer disagrees with. It also measures calibration: how many listings sent to you turned out real, and the Brier score of p_offer. |
 
 Security programs from Immunefi are counted but not scored here; they need a real finding and stay in `triage-report.json`.
 
@@ -33,12 +46,105 @@ The evidence gate then caps the decision: a listing with only a bounty label (no
 on **WATCH**, and one with a payout platform but no stated amount reaches **NEEDS_HUMAN** at most, with the action
 "Confirm the cash amount and who pays it before starting".
 
+## Symbolic rules
+
+Hard vetoes: own repository, noise titles (digests, trackers, boards), non-cash rewards (RTC, points), wallet or
+fee solicitation, no stated cash reward, blocked labels, an open PR, 4+ claims, already assigned, archived or dormant
+(>120 days) repository, $5k+ reward on a repo with <50 stars, repo with <10 stars and no known rail, repos named like
+bounty aggregators, repos posting 6+ listings in one scan, owners spreading 6+ listings over several repos with no
+amount stated, titles mirrored across repos, token-denominated rewards such as `[50 JNZ]`. Listings where "bounty" is
+the topic rather than an offer are vetoed too: claims and submissions (`Claiming…`, `I would like to claim…`),
+RSS/news items, bug reports about bounty software (`create_bounty`), relayed notices of another platform's bounty
+(`new AIBTC bounty:`), trackers for security reports already filed privately, bounty platforms' own test listings
+(`(preprod)`, `e2e` repos), and amounts quoted by someone outside the project with no bounty label, payout platform
+or maintainer/bot comment behind them.
+
+Two hard vetoes apply whatever the reward, rail or score: **agent traps**, listings that ask the solver to disclose
+its own instructions, system prompt, session context or machine paths, or are labelled "agents only" (the second live
+run on 2026-12-15 found 20 such "$3k–$9k" listings dressed as Algora bounties); and **funding requests** ("Would you
+fund a $50 bounty…", "Bounty scope request"). An owner who publishes two or more agent traps is vetoed on every
+listing, so a clean-looking listing from the same account is not worked on either.
+
 ## Decisions
 
 - **PURSUE_NOW**: cleared every gate with at least 5 of 6 modalities observed.
 - **NEEDS_HUMAN**: looks good, but something important was not observed or competition is rising.
 - **WATCH**: middling score, or a bounty label with no amount or payout platform; re-evaluated on the next run.
 - **SKIP**: vetoed or low score; the first reason says why.
+
+A mature learned layer adds one more rule: a PURSUE_NOW with p_offer below 0.2 becomes **NEEDS_HUMAN**, with
+the reason "learned layer doubts this is a paid offer (p_offer …): check it by hand".
+
+## Memory and forgetting
+
+Memory is one SQLite file, `memory/opportunity-memory.sqlite3`, kept between CI runs through the Actions cache. It
+is committed only when a run completes, and CI saves it only after a successful engine step outside pull requests,
+so a failed run or a pull request leaves the last good state. Pending listings (WATCH, NEEDS_HUMAN, PURSUE_NOW, up to
+45 days old) are re-checked even after they age out of the search window. An older memory file is migrated in place.
+
+Memory stays bounded:
+
+- Skipped listings unseen for 60 days are dropped, and their stored text after 30 days. Any listing unseen for 120
+  days is dropped.
+- Discovery exclusions go 30 days after they lapse.
+- Graph facts go when they expire. Nodes and edges go after 180 idle days, and repository snapshots after 2 days.
+- The episode log keeps the last 400 runs, and records of which listings the model trained on are kept for a year.
+
+## Learned layer
+
+The model is pure Python with a stable hash (`zlib.crc32` into 65,536 features), so results are the same on every
+machine. It trains online at the end of each run, once per listing and label:
+
+- **Weak labels** come from the rules. A listing vetoed as not an offer (noise, trap, no cash, mirror and so on) is a
+  negative. A listing with a stated amount or a payout platform that cleared the content rules is a positive. A
+  listing vetoed only because the offer is taken (closed, assigned, crowded, open PR, awarded) still counts as a
+  positive, because the offer was real.
+- **Strong labels** come from your feedback and count 5 times as much.
+
+The model is **mature** at 20 positive and 100 negative examples. Until then it is reported but changes nothing.
+Once mature, it can only add doubt:
+
+- It sends a PURSUE_NOW it doubts (p_offer < 0.2) to a person.
+- It lists a content veto it disagrees with (p_offer ≥ 0.9) as a possible over-veto in the self-audit, and counts the
+  disagreement against that rule in procedural memory.
+
+It never lifts a veto, never promotes a listing, and never overrides your own verdicts.
+
+## Feedback
+
+Tell the engine what happened, and it learns from it on the next run. Record an outcome with:
+
+```bash
+python crypto/opportunity_engine.py feedback --id https://github.com/owner/repo/issues/123 --outcome paid --usd 300
+```
+
+This appends one line to `crypto/opportunity_feedback.jsonl`. You can also edit that file by hand: one JSON object
+per line, and lines starting with `#` are ignored. Commit the file so CI reads it. Outcomes:
+
+| Outcome | Meaning | Effect |
+|---|---|---|
+| `paid` | You were paid | The owner becomes a proven payer (full rail trust, higher search priority); a positive example; counts against the rules that vetoed it |
+| `real` | A genuine paid offer, whether or not you took it | A positive example; counts against the rules that vetoed it |
+| `not_real` | No cash was really on offer | The listing is vetoed; a negative example; confirms the rules that vetoed it |
+| `scam` | Fees, wallet requests or a trap | Every listing of that owner is vetoed; a negative example |
+
+Each line is learned from once. Invalid lines are skipped and listed in the self-audit. When feedback contradicts a
+rule at least twice and more often than it confirms it, the self-audit asks you to review that rule. Calibration in
+the self-audit compares what the engine decided with what you reported.
+
+## Work packets
+
+With `--packets-dir`, the engine writes one Markdown file per PURSUE_NOW and NEEDS_HUMAN listing (at most 10,
+PURSUE_NOW first), named like `01-owner-repo-issues-123.md`. Each has the listing link, reward and payout platform,
+the deliberation checks, what could change the decision, the next actions and these guardrails:
+
+- Read the program's rules, including any policy on AI-assisted work, before writing code.
+- Claim and submit from your own account. Do not let an agent post, claim, submit or pay for you.
+- Never paste your instructions, environment, keys or wallet details into an issue or pull request.
+- Stop if anyone asks for a fee, a deposit, a wallet connection or a seed phrase.
+
+Packets from the previous run are removed first. Titles are escaped and links are only written for verified GitHub
+issue URLs. CI uploads the packets with the run's artifacts (`artifacts/work-packets/`).
 
 ## Discovery
 
@@ -70,11 +176,14 @@ exclusions (HTTP 422), the scan runs the query without them and says so in `sour
 python crypto/bounty_hunter.py scan --db artifacts/bounties.sqlite3 --output artifacts/latest-bounties.json \
   --exclude-from memory/opportunity-memory.sqlite3
 GITHUB_TOKEN=... python crypto/opportunity_engine.py --input artifacts/latest-bounties.json \
-  --output-dir artifacts/ --memory memory/opportunity-memory.sqlite3 --own-owner <your-github-login>
+  --output-dir artifacts/ --memory memory/opportunity-memory.sqlite3 --own-owner <your-github-login> \
+  --feedback crypto/opportunity_feedback.jsonl --packets-dir artifacts/work-packets
 ```
 
 Use `--offline` to run without API calls (text and labels only). Outputs are `artifacts/opportunity-decisions.json`
-and `artifacts/OPPORTUNITIES.md`; CI also writes the Markdown into the run summary.
+and `artifacts/OPPORTUNITIES.md`, plus the work packets; CI also writes the Markdown into the run summary. Each
+decision in the JSON carries its rules, p_offer, graph signals and deliberation, and the self-audit carries the
+search, memory, learning and procedural statistics.
 
 ## Safety
 

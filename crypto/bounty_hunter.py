@@ -83,7 +83,7 @@ def github_rows(data):
             m=re.search(r"\b(?:bounty|reward|payout)\s*(?::|=|of|up to)?\s*\$\s*([\d,]+(?:\.\d{1,2})?)([kKmM]?)",
                         body[:1500],re.I)
         assignees=p.get("assignees")
-        rows.append({"id":"github:"+url.split("github.com/",1)[1],
+        rows.append({"id":"github:"+url.split("github.com/",1)[1].lower(),
             "platform":"github","title":str(p.get("title") or "")[:300],"url":url,
             "reward_max_usd":amount(m.group(1)+m.group(2)) if m else None,
             "status":"listed_not_validated","eligibility":"check_issue_rules",
@@ -140,7 +140,7 @@ def load_exclusions(path,at=None,limit=12):
     try:
         con=sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True)
         try:
-            rows=con.execute("SELECT repo FROM discovery_exclusions WHERE until > ? ORDER BY listings DESC, repo LIMIT ?",
+            rows=con.execute("SELECT repo FROM discovery_exclusions WHERE until > ? AND listings>=8 AND reason<>'agent_prompt_injection' ORDER BY listings DESC, repo LIMIT ?",
                              (at,limit)).fetchall()
         finally: con.close()
     except sqlite3.Error as e:
@@ -320,6 +320,9 @@ class CryptoBountyHunter:
         if len(failures)==2: raise RuntimeError("Both live sources failed: "+"; ".join(failures))
         # Only exclusions a query actually ran with: GitHub fits at most MAX_EXCLUDED_PER_QUERY per
         # query, and a query that rejected its exclusions (422) ran without them.
+        for stat in query_stats:
+            if not stat["pages"]:
+                stat["excluded_repos"],stat["excluded"]=0,[]
         applied={r for s in query_stats for r in s.get("excluded") or []}
         return {"scanned_at":now(),"discovered":len(found),"source_errors":failures+partial,
             "query_stats":query_stats,"excluded_repos":[r for r in self.exclude_repos if r in applied],

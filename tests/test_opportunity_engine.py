@@ -27,7 +27,7 @@ def iso(days_ago):
 
 
 def row(n, title, body="", labels=("bounty",), reward=None, created=2, comments=0, assoc="OWNER", owner="acme", repo="lib"):
-    return {"id": "github:%s/%s/issues/%d" % (owner, repo, n), "platform": "github", "title": title,
+    return {"id": "github:%s/%s/issues/%d" % (owner.lower(), repo.lower(), n), "platform": "github", "title": title,
             "url": "https://github.com/%s/%s/issues/%d" % (owner, repo, n), "reward_max_usd": reward,
             "signals": {"labels": list(labels), "comments": comments, "assignees": 0, "author_association": assoc,
                         "created_at": iso(created), "body_excerpt": body}}
@@ -712,11 +712,11 @@ class AgentTrapTests(unittest.TestCase):
         r = self.trap(110, "- Check balance before/after strategy call", labels=("Autonomus Agents Only", "💎 Bounty"))
         self.assertIn("agent_prompt_injection", self.decide([r])["decisions"][0]["reasons"])
 
-    def test_trap_repository_is_left_out_of_discovery_after_one_listing(self):
+    def test_one_trap_does_not_exclude_its_repository_from_discovery(self):
         mem = e.Memory(None)
         result = self.decide([self.trap(120, self.TRAP_BODIES[0])], memory=mem)
-        self.assertEqual(result["discovery_feedback"]["exclude_repos"], ["ClankerNation/OpenAgents"])
-        self.assertEqual(mem.excluded_repos(NOW), ["ClankerNation/OpenAgents"])
+        self.assertEqual(result["discovery_feedback"]["exclude_repos"], [])
+        self.assertEqual(mem.excluded_repos(NOW), [])
 
     def test_ordinary_text_is_not_a_trap(self):
         for title, body in (("[Bounty $200] Improve the system prompt used by the summarizer",

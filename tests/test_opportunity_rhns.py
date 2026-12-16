@@ -136,21 +136,15 @@ class KnowledgeGraphTests(unittest.TestCase):
             self.assertNotIn("owner_published_agent_traps", second["github:one/b/issues/5"]["rules"])
             self.assertIn("owner_published_agent_traps", second["github:two/b/issues/6"]["rules"])
 
-    def test_award_notice_vetoes_the_listing_and_builds_payer_trust_for_the_owner(self):
+    def test_award_notice_vetoes_only_the_listing_without_owner_payer_trust(self):
         award = {"body": "🎉🎈 @dev has been awarded $50 by Acme! 🎈🎊", "author_association": "NONE", "user": ALGORA_BOT}
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "m.sqlite3")
             first = by_id(run([good(1)], FakeReader(routes("acme", "lib", 1, comments=[award])), e.Memory(path)))
             self.assertIn("bounty_already_awarded", first["github:acme/lib/issues/1"]["rules"])
-            # No payout platform and posted by an outsider, but the owner has paid before.
-            nxt = row(2, "[$200] Fix the importer", "Acceptance criteria: - [ ] imports", reward=200, assoc=None)
-            second = by_id(run([nxt], FakeReader(routes("acme", "lib", 2)), e.Memory(path), now=NOW + timedelta(days=1)))
-            d = second["github:acme/lib/issues/2"]
-            self.assertEqual(d["graph"]["payer_history"], 1)
-            self.assertIn("rail_trust=1.00", " ".join(d["reasons"]))
-            payer = d["deliberation"]["checks"][3]
-            self.assertEqual(payer["verdict"], "likely")  # a platform's award; only your own payment proves it
-            self.assertIn("1 award(s) through a bounty platform", payer["evidence"])
+            second = by_id(run([good(2)], None, e.Memory(path), now=NOW + timedelta(days=1)))
+            self.assertEqual(second["github:acme/lib/issues/2"]["graph"]["payer_history"], 0)
+            self.assertEqual(second["github:acme/lib/issues/2"]["graph"]["paid_by_you"], 0)
 
     def test_a_maintainers_award_notice_ends_the_listing_but_is_not_payment_history(self):
         award = dict(MAINTAINER, body="@dev has been awarded the bounty, thanks!")
@@ -169,8 +163,13 @@ class KnowledgeGraphTests(unittest.TestCase):
         self.assertEqual(award("The bounty has been paid to @dev", user={"login": "opirebot[bot]", "type": "Bot"}),
                          (True, "opire"))
         self.assertEqual(award("Awarded the bounty to @dev", "MEMBER", {"login": "m", "type": "User"}), (True, None))
+        self.assertEqual(award("Bounty paid to @dev"), (True, "algora"))
+        self.assertEqual(award("@dev has been awarded $50", user={"login": "unrelated[bot]", "type": "Bot"}),
+                         (False, None))
         for body in ("@dev has not been awarded yet", "The bounty will be awarded to @dev once merged",
-                     "When it merges, the bot posts `@dev has been awarded`"):
+                     "When it merges, the bot posts `@dev has been awarded`",
+                     "We have not awarded the bounty to @dev", "If @dev has been awarded $50",
+                     "Has the bounty been awarded to @dev?", "@dev has been awarded $50 (pending confirmation)"):
             self.assertEqual(award(body), (False, None), body)
         # A bot's login on a user account, and anyone outside the project, are not trusted.
         self.assertEqual(award("@dev has been awarded $50", user={"login": "algora-pbc[bot]", "type": "User"}),
@@ -200,11 +199,37 @@ class KnowledgeGraphTests(unittest.TestCase):
             d = by_id(run(rows, memory=e.Memory(path)))
             self.assertIn("agent_prompt_injection", d["github:open/a/issues/1"]["rules"])
             self.assertNotIn("owner_published_agent_traps", d["github:open/clean/issues/3"]["rules"])
-            self.assertIn("owner_published_agent_traps", d["github:crew/clean/issues/6"]["rules"])
-            # An outsider's trap neither takes its repository out of discovery nor follows the owner.
-            self.assertEqual(b.load_exclusions(path, at=NOW.isoformat(timespec="seconds")), ["crew/a"])
+            self.assertNotIn("owner_published_agent_traps", d["github:crew/clean/issues/6"]["rules"])
+            # Neither an outsider nor a past contributor can poison owner or discovery memory.
+            self.assertEqual(b.load_exclusions(path, at=NOW.isoformat(timespec="seconds")), [])
             later = by_id(run([good(7, owner="open", repo="b")], memory=e.Memory(path), now=NOW + timedelta(days=1)))
             self.assertEqual(later["github:open/b/issues/7"]["graph"]["owner_traps"], 0)
+
+    def test_old_unattributed_traps_and_awards_do_not_grant_owner_facts(self):
+        mem = e.Memory(None)
+        for n in (1, 2):
+            mem.graph.fact("owner:acme", "agent_trap", "github:acme/a/issues/%d" % n, NOW)
+        mem.graph.fact("owner:acme", "awarded", "github:acme/a/issues/3", NOW)
+        result = run([good(4)], memory=mem)["decisions"][0]
+        self.assertEqual(result["graph"]["owner_traps"], 0)
+        self.assertEqual(result["graph"]["payer_history"], 0)
+
+    def test_legacy_single_trap_exclusion_is_not_restored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "m.sqlite3")
+            mem = e.Memory(path)
+            mem.exclude_repos({"acme/lib": (1, "agent_prompt_injection")}, NOW)
+            mem.commit()
+            self.assertEqual(mem.excluded_repos(NOW), [])
+            self.assertEqual(b.load_exclusions(path, at=NOW.isoformat(timespec="seconds")), [])
+            mem.close()
+
+    def test_single_maintainer_trap_does_not_hide_a_clean_sibling(self):
+        mem = e.Memory(None)
+        result = run([row(1, "Agent task", TRAP_BODY), good(2)], memory=mem)
+        self.assertIn("agent_prompt_injection", by_id(result)["github:acme/lib/issues/1"]["rules"])
+        self.assertEqual(result["discovery_feedback"]["exclude_repos"], [])
+        self.assertEqual(mem.excluded_repos(NOW), [])
 
     def test_traps_found_late_in_the_search_reach_listings_that_finished_earlier(self):
         trap = dict(MAINTAINER, body=TRAP_BODY)
@@ -463,8 +488,22 @@ class FeedbackTests(unittest.TestCase):
               {"id": "github:acme/issues/issues/2", "outcome": "paid", "usd": 300.0}]
         d = by_id(run([good(1, owner="Acme", repo="Lib"), good(3, owner="acme", repo="other")], memory=mem,
                       feedback_entries=fb, now=NOW + timedelta(days=1)))
-        self.assertIn("you_marked_it_not_real", d["github:Acme/Lib/issues/1"]["rules"])
+        self.assertIn("you_marked_it_not_real", d["github:acme/lib/issues/1"]["rules"])
         self.assertEqual(d["github:acme/other/issues/3"]["graph"]["paid_by_you"], 1)
+
+    def test_canonical_feedback_matches_legacy_memory_and_graph(self):
+        mem = e.Memory(None)
+        legacy = good(7, owner="Acme", repo="Issues")
+        lid = legacy["id"]
+        mem.con.execute("INSERT INTO listing_memory (id,first_seen,last_seen,runs,row_json) VALUES (?,?,?,?,?)",
+                        (lid, NOW.isoformat(), NOW.isoformat(), 1, json.dumps(legacy)))
+        entry, err = feedback.validate({"id": legacy["url"], "outcome": "not_real"})
+        self.assertIsNone(err)
+        self.assertEqual(entry["id"], "github:acme/issues/issues/7")
+        result = run([legacy], memory=mem, feedback_entries=[entry])
+        self.assertIn("you_marked_it_not_real", result["decisions"][0]["rules"])
+        self.assertEqual(mem.trained_label(lid), (0, "feedback"))
+        self.assertEqual(mem.con.execute("SELECT COUNT(*) FROM listing_memory").fetchone()[0], 1)
 
     def test_feedback_for_an_unseen_listing_waits_for_its_text(self):
         mem = e.Memory(None)
@@ -477,6 +516,17 @@ class FeedbackTests(unittest.TestCase):
         stats = later["self_audit"]["learning"]["feedback"]
         self.assertEqual((stats["new"], stats["applied_pending"], stats["pending"]), (0, 1, 0))
         self.assertTrue(any("waiting feedback label" in r for r in later["self_audit"]["reflection"]))
+
+    def test_pending_feedback_does_not_train_on_a_row_without_text(self):
+        mem = e.Memory(None)
+        r = row(9, "", "", labels=())
+        fb = [{"id": r["id"], "outcome": "real"}]
+        first = run([r], memory=mem, feedback_entries=fb)
+        self.assertEqual(first["self_audit"]["learning"]["feedback"]["pending"], 1)
+        self.assertEqual(mem.trained_label(r["id"]), (None, None))
+        second = run([good(9)], memory=mem, feedback_entries=fb, now=NOW + timedelta(days=1))
+        self.assertEqual(second["self_audit"]["learning"]["feedback"]["pending"], 0)
+        self.assertEqual(mem.trained_label(r["id"]), (1, "feedback"))
 
     def test_a_corrected_amount_updates_the_record_without_learning_twice(self):
         mem = e.Memory(None)
@@ -548,7 +598,7 @@ class DeliberationAndMotorTests(unittest.TestCase):
     def test_closed_issue_trap_owner_and_thin_margin(self):
         d = {"score": 0.57, "stage_reached": 2, "reward_usd": None,
              "modalities": {"text": {"offers": [], "body_chars": 40}, "labels": {"bounty_label": True},
-                            "activity": {"observed": True, "state": "closed", "claims": 3},
+                            "activity": {"observed": True, "state": "closed", "claims": 3, "issue_refreshed": True},
                             "linked_prs": {"observed": True, "open_prs": 1},
                             "repo": {"observed": True, "stars": 5, "days_since_push": 0}, "rail": {"rail": None}}}
         out = deliberation.deliberate(d, {"owner_traps": 2}, 0.55)
@@ -612,6 +662,12 @@ class DeliberationAndMotorTests(unittest.TestCase):
         self.assertEqual(check["verdict"], "unknown")
         self.assertIn("re-reading the issue failed", check["evidence"])
 
+    def test_incomplete_issue_response_does_not_claim_current_availability(self):
+        r = routes("acme", "lib", 1, issue={"comments": 0})
+        d = run([good(1)], FakeReader(r))["decisions"][0]
+        check = {c["check"]: c for c in d["deliberation"]["checks"]}["Open and unassigned"]
+        self.assertEqual(check["verdict"], "unknown")
+
     def test_competition_stays_unknown_until_every_page_is_read(self):
         r = routes("acme", "lib", 1)
         r["/repos/acme/lib/issues/1/comments"] = None  # the comments fail; the timeline is read
@@ -635,8 +691,8 @@ class DeliberationAndMotorTests(unittest.TestCase):
             return {c["check"]: c for c in deliberation.deliberate(d, graph, 0.55)["checks"]}["Will the payer pay"]
         self.assertEqual(payer({"payer_history": 1, "paid_by_you": 1})["verdict"], "proven")
         awarded = payer({"payer_history": 2, "paid_by_you": 0, "platform_awards": 2})
-        self.assertEqual(awarded["verdict"], "likely")
-        self.assertIn("2 award(s) through a bounty platform", awarded["evidence"])
+        self.assertEqual(awarded["verdict"], "unproven")
+        self.assertNotIn("award(s)", awarded["evidence"])
         self.assertEqual(payer({})["verdict"], "unproven")
 
 

@@ -18,6 +18,10 @@ class BountyTests(unittest.TestCase):
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]["reward_max_usd"],250000)
 
+    def test_github_ids_use_canonical_case(self):
+        rows=b.github_rows({"items":[{"html_url":"https://github.com/Acme/Issues/issues/42","title":"Bounty"}]})
+        self.assertEqual(rows[0]["id"],"github:acme/issues/issues/42")
+
     def test_github_unknown_reward(self):
         rows=b.github_rows({"items":[
             {"html_url":"https://github.com/a/b/issues/1","title":"Crypto bounty","body":"Open issue"},

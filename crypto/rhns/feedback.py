@@ -22,7 +22,7 @@ ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-
 def normalize_id(value) -> str | None:
     value = str(value or "").strip()
     m = LISTING_ID.fullmatch(value) or ISSUE_URL.fullmatch(value)
-    return "github:%s/%s/issues/%s" % m.groups() if m else None
+    return "github:%s/%s/issues/%s" % (m[1].lower(), m[2].lower(), m[3]) if m else None
 
 
 def validate(raw) -> tuple:
@@ -72,7 +72,8 @@ def load(path) -> tuple:
         return [], []
     # Records end at the file's newlines only: str.splitlines() would also split inside a note that
     # holds U+2028 or another Unicode line separator, which JSON leaves unescaped.
-    return parse_lines(p.read_text(encoding="utf-8").split("\n"))
+    with p.open(encoding="utf-8") as lines:
+        return parse_lines(lines)
 
 
 def entry_key(entry: dict) -> str:

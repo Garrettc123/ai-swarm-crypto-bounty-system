@@ -28,7 +28,7 @@ The modules behind each step are in crypto/rhns/; this file is the procedural co
 * Discovery feedback: repositories whose every listing was population noise are kept in
   memory for 14 days; the scanner leaves them out of its next searches (--exclude-from).
 * Declarative memory: a knowledge graph of owners, repositories, listings and rails, with
-  expiring facts (agent traps, awards paid, cash offers, a person's feedback) that later runs
+  expiring facts (attributed agent traps, listing award notices, cash offers, a person's feedback) that later runs
   and sibling listings reason over: an owner with two trap listings is vetoed everywhere.
 * Learned layer: an online logistic model (p_offer) trained on the rules' verdicts and on a
   person's feedback. It never vetoes; when mature it can only send a PURSUE_NOW to a person.
@@ -168,7 +168,7 @@ CLAIM_COMMENT = re.compile(
 _HANDLE = r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
 AWARD_NOTICE = re.compile(
     r"(%s\s+(?:has|have)\s+been\s+(?:awarded|rewarded|paid)\b"
-    r"|\b(?:bounty|reward)\s+(?:was|has\s+been)\s+(?:awarded|paid(?:\s+out)?)\s+to\s+%s"
+    r"|\b(?:bounty|reward)\s+(?:(?:was|has\s+been)\s+)?(?:awarded|paid(?:\s+out)?)\s+to\s+%s"
     r"|\bawarded\s+(?:the\s+)?(?:bounty|reward)\s+to\s+%s)" % (_HANDLE, _HANDLE, _HANDLE), re.I)
 TOKEN_TITLE = re.compile(r"\[\s*\d[\d,.]*\s*([A-Za-z]{2,6})\s*\]")
 CASH_TICKERS = {"usd", "usdc", "usdt", "dai", "eur", "gbp", "btc", "sats", "sat", "eth"}
@@ -185,10 +185,8 @@ RAILS = (
     ("issuehunt", re.compile(r"issuehunt", re.I)),
 )
 MAINTAINER = {"OWNER", "MEMBER", "COLLABORATOR"}
-# Issue authors whose listings speak for the project: maintainers and past contributors. A trap posted
-# by anyone else is vetoed on its own but says nothing about the owner (live scan 2026-12-15: all 20
-# trap listings came from one CONTRIBUTOR account, so maintainers alone would miss the campaign).
-AFFILIATED = MAINTAINER | {"CONTRIBUTOR"}
+# Past contribution alone does not authorize someone to speak for the repository owner.
+AFFILIATED = MAINTAINER
 # A listing that says it copies another repository's issue ("Source URL: <other repo issue>").
 MIRROR_MARKER = re.compile(r"(source\s*url|original\s*(link|issue|url)|原始链接|mirror(ed)?\s*(of|from|notice)|\bmirror\b)", re.I)
 ANY_ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/issues/\d+")
@@ -377,25 +375,27 @@ class Memory:
 
     def excluded_repos(self, now: datetime, limit: int = 12) -> list:
         return [r[0] for r in self.con.execute(
-            "SELECT repo FROM discovery_exclusions WHERE until > ? ORDER BY listings DESC, repo LIMIT ?",
+            "SELECT repo FROM discovery_exclusions WHERE until > ? AND listings>=8 AND reason<>'agent_prompt_injection' ORDER BY listings DESC, repo LIMIT ?",
             (now.isoformat(timespec="seconds"), limit))]
 
     def pending(self, exclude: set, now: datetime, max_age_days: int = 45, limit: int = 15) -> list:
         """Listings still worth a look (WATCH / NEEDS_HUMAN / PURSUE_NOW) that discovery no longer
         returns, e.g. because they aged out of the search date window. Newest first."""
         since = (now - timedelta(days=max_age_days)).isoformat(timespec="seconds")
-        out = []
+        out, seen = [], {id_.lower() for id_ in exclude}
         for id_, raw in self.con.execute(
                 "SELECT id,row_json FROM listing_memory WHERE last_decision IN (?,?,?) AND row_json IS NOT NULL "
                 "AND first_seen >= ? ORDER BY last_seen DESC", (WATCH, NEEDS_HUMAN, PURSUE_NOW, since)):
-            if id_ in exclude:
+            if id_.lower() in seen:
                 continue
             try:
                 r = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(r, dict) and r.get("id") == id_ and isinstance(r.get("url"), str):
-                out.append(r)
+            if (isinstance(r, dict) and str(r.get("id")).lower() == id_.lower()
+                    and isinstance(r.get("url"), str)):
+                out.append(dict(r, id=id_.lower()))
+                seen.add(id_.lower())
             if len(out) >= limit:
                 break
         return out
@@ -403,7 +403,7 @@ class Memory:
     def recall(self, id_: str):
         row = self.con.execute(
             "SELECT first_seen,last_decision,last_claims,runs FROM listing_memory WHERE id=?",
-            (id_,)).fetchone()
+            (self.canonical_id(id_),)).fetchone()
         return None if row is None else dict(zip(("first_seen", "last_decision", "last_claims", "runs"), row))
 
     def remember(self, d: Decision, claims: int | None, at: str, row: dict | None = None):
@@ -415,19 +415,20 @@ class Memory:
             "last_claims=COALESCE(excluded.last_claims,listing_memory.last_claims),runs=listing_memory.runs+1,"
             "row_json=COALESCE(excluded.row_json,listing_memory.row_json),last_rules=excluded.last_rules,"
             "last_score=excluded.last_score,last_p_offer=excluded.last_p_offer",
-            (d.id, at, at, d.decision, claims, row_json, json.dumps(d.rules), d.score, d.p_offer))
+            (self.canonical_id(d.id), at, at, d.decision, claims, row_json, json.dumps(d.rules), d.score, d.p_offer))
 
     def row_for(self, id_: str):
-        got = self.con.execute("SELECT row_json FROM listing_memory WHERE id=?", (id_,)).fetchone()
+        got = self.con.execute("SELECT row_json FROM listing_memory WHERE id=?", (self.canonical_id(id_),)).fetchone()
         try:
             row = json.loads(got[0]) if got and got[0] else None
         except ValueError:
             return None
-        return row if isinstance(row, dict) and row.get("id") == id_ else None
+        return row if (isinstance(row, dict) and str(row.get("id")).lower() == id_.lower()
+                       and has_listing_text(row)) else None
 
     def verdict(self, id_: str):
         """The engine's last verdict on a listing: (decision, rules) or None."""
-        got = self.con.execute("SELECT last_decision,last_rules FROM listing_memory WHERE id=?", (id_,)).fetchone()
+        got = self.con.execute("SELECT last_decision,last_rules FROM listing_memory WHERE id=?", (self.canonical_id(id_),)).fetchone()
         if got is None:
             return None
         try:
@@ -453,20 +454,22 @@ class Memory:
                              ((name, j, w) for j, w in model.w.items()))
 
     def trained_label(self, id_: str):
-        got = self.con.execute("SELECT label,source FROM model_examples WHERE id=?", (id_,)).fetchone()
+        got = self.con.execute("SELECT label,source FROM model_examples WHERE lower(id)=lower(?) "
+                               "ORDER BY (source='feedback') DESC, at DESC LIMIT 1", (id_,)).fetchone()
         return (got[0], got[1]) if got else (None, None)
 
     def mark_trained(self, id_: str, label: int, source: str, at: str):
-        self.con.execute("INSERT OR REPLACE INTO model_examples (id,label,source,at) VALUES (?,?,?,?)",
-                         (id_, label, source, at))
+        self.con.execute("DELETE FROM model_examples WHERE lower(id)=lower(?)", (id_,))
+        self.con.execute("INSERT INTO model_examples (id,label,source,at) VALUES (?,?,?,?)",
+                         (id_.lower(), label, source, at))
 
     # ---- recursion over outcomes: a person's feedback ---------------------------------
     def canonical_id(self, id_: str) -> str:
         """The listing as the scanner stored it. GitHub owner and repository names ignore case, so
         feedback typed as acme/lib matches the stored Acme/Lib listing."""
-        got = self.con.execute("SELECT id FROM listing_memory WHERE lower(id)=lower(?) ORDER BY last_seen DESC LIMIT 1",
+        got = self.con.execute("SELECT id FROM listing_memory WHERE lower(id)=lower(?) ORDER BY last_seen DESC, id LIMIT 1",
                                (id_,)).fetchone()
-        return got[0] if got else id_
+        return got[0] if got else id_.lower()
 
     def ingest_feedback(self, entries: list, now: datetime) -> dict:
         """Learn from feedback not seen before: facts in the knowledge graph (an owner who paid, a scam),
@@ -482,10 +485,11 @@ class Memory:
             ttl = 730 if e["outcome"] == "paid" else 365
             source = "feedback:" + id_.lower()
             entities = (listing_node(id_), repo_node(owner + "/" + repo), owner_node(owner))
-            got = self.con.execute("SELECT usd FROM feedback_log WHERE key=?", (key,)).fetchone()
+            got = self.con.execute("SELECT key,usd FROM feedback_log WHERE lower(id)=lower(?) AND outcome=? "
+                                   "ORDER BY at DESC,rowid DESC LIMIT 1", (id_, e["outcome"])).fetchone()
             if got is not None:
-                if e.get("usd") is not None and got[0] != e["usd"]:
-                    self.con.execute("UPDATE feedback_log SET usd=? WHERE key=?", (e["usd"], key))
+                if e.get("usd") is not None and got[1] != e["usd"]:
+                    self.con.execute("UPDATE feedback_log SET usd=? WHERE key=?", (e["usd"], got[0]))
                     for entity in entities:
                         self.graph.fact(entity, e["outcome"], source, now, e["usd"], ttl)
                     updated += 1
@@ -599,6 +603,7 @@ class WorkingMemory:
     def note_trap(self, owner: str, listing_id: str) -> bool:
         """True if this is new to working memory."""
         seen = self.traps.setdefault(owner.lower(), set())
+        listing_id = listing_id.lower()
         if listing_id in seen:
             return False
         seen.add(listing_id)
@@ -612,14 +617,14 @@ class WorkingMemory:
         of, rf = self._facts_of(owner_node(owner)), self._facts_of(repo_node(repo))
         lf = self._facts_of(listing_node(row["id"]))
         if owner not in self._trap_sources:
-            self._trap_sources[owner] = set(self.kg.sources(owner_node(owner), "agent_trap", self.now)) if self.kg else set()
-        traps = (self._trap_sources[owner] | self.traps.get(owner, set())) - {row["id"]}
+            self._trap_sources[owner] = {s.lower() for s in self.kg.sources(owner_node(owner), "authorized_agent_trap", self.now)} if self.kg else set()
+        traps = (self._trap_sources[owner] | self.traps.get(owner, set())) - {row["id"].lower()}
 
         def n(facts, kind):
             return (facts.get(kind) or {}).get("count", 0)
 
-        return {"owner_traps": len(traps), "payer_history": n(of, "awarded") + n(of, "paid"),
-                "paid_by_you": n(of, "paid"), "platform_awards": n(of, "awarded"),
+        return {"owner_traps": len(traps), "payer_history": n(of, "paid"),
+                "paid_by_you": n(of, "paid"),
                 "flagged_scam": n(of, "scam"),
                 "listing_feedback": next((k for k in ("scam", "not_real", "paid", "real") if n(lf, k)), None),
                 "repo_noise": n(rf, "noise"), "repo_cash_offers": n(rf, "cash_offer")}
@@ -763,6 +768,17 @@ def perceive_rail(row: dict, extra_text: str = "") -> Perception:
                                      "posted_by_maintainer": posted_by_maintainer})
 
 
+def affirmative_award(body: str) -> bool:
+    # Reject conditional, negative, quoted and interrogative notices rather than matching a
+    # positive-looking substring in them. A standalone affirmative notice can close the listing.
+    for line in CODE_SPAN.sub(" ", body).splitlines():
+        if "?" in line or re.search(r"\b(?:not|never|nobody|no one|pending|if|whether|until|yet|will|would|could|might|should|once)\b", line, re.I):
+            continue
+        if AWARD_NOTICE.match(re.sub(r"^[^\w@>\"']*(?:(?:the|we)\s+)?", "", line, flags=re.I)):
+            return True
+    return False
+
+
 def perceive_activity(row: dict, comments: list | None, now: datetime, complete: bool = True) -> Perception:
     """complete=False means only some comment pages were read: counts are lower bounds, so they
     can still veto (crowded) but the modality does not count as observed."""
@@ -781,9 +797,8 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
             last_claim = (c or {}).get("created_at") or last_claim
         if (c or {}).get("author_association") in MAINTAINER:
             maintainer_replies += 1
-        if _trusted_comment(c) and AWARD_NOTICE.search(CODE_SPAN.sub(" ", body)):
-            # Ends this listing either way; only a bounty platform's own notice counts as payment
-            # history for the owner (a maintainer's word is not a settlement).
+        if _trusted_comment(c) and affirmative_award(body):
+            # Ends this listing; an award notice is not settlement evidence for its owner.
             award = True
             award_platform = _bounty_bot(c) or award_platform
             amount = re.search(_AMOUNT, CODE_SPAN.sub(" ", body), re.I)
@@ -918,6 +933,11 @@ def reward_usd(row: dict, p: dict):
     """The listing's own structured reward, else the largest amount offered in its text."""
     reward = structured_reward(row)
     return reward if reward is not None else p["text"].signals.get("offered_usd")
+
+
+def has_listing_text(row: dict) -> bool:
+    sig = row.get("signals") or {}
+    return bool(str(row.get("title") or "").strip() or str(sig.get("body_excerpt") or "").strip())
 
 
 def listing_features(row: dict) -> dict:
@@ -1148,6 +1168,7 @@ class Evaluation:
         self.p["activity"] = perceive_activity(row, None, now)
         self.stage, self.steps_done, self.calls, self.last_step = 1, 0, 0, None
         self.issue_refreshed = False
+        self.maintainer_trap_comment = False
         m = ISSUE_URL.fullmatch(row.get("url") or "")
         self.owner, self.name, self.number = m.groups() if m else (None, None, None)
         self.repo = (self.owner + "/" + self.name).lower() if m else None
@@ -1172,6 +1193,11 @@ class Evaluation:
         self.p["activity"].signals["issue_refreshed"] = self.issue_refreshed
         return decide(self.row, self.p, self.now, self.own_owners, self.stage, self.memory_rec, self.population,
                       self.graph, self.neural)
+
+    def owner_trap(self) -> bool:
+        # Attribute issue text to its author, and comments to their own authors, not to the issue author.
+        return ((_affiliated(self.row) and perceive_text(self.row).signals.get("agent_secret_request"))
+                or self.maintainer_trap_comment)
 
     def settle(self):
         """Before the final decision: re-read working memory, so owner knowledge learned late in the
@@ -1236,7 +1262,8 @@ class Evaluation:
         # keeps everything already observed.
         issue = reader.get("%s/issues/%s" % (self._base, self.number))
         if isinstance(issue, dict):
-            self.issue_refreshed = True
+            self.issue_refreshed = (issue.get("state") in ("open", "closed")
+                                    and (isinstance(issue.get("assignees"), list) or "assignee" in issue))
             self.row = refresh_row(self.row, issue)
             self._perceive_text()
             self.p["activity"] = perceive_activity(self.row, None, self.now)
@@ -1249,6 +1276,9 @@ class Evaluation:
         if comments is not None:
             self.p["activity"] = perceive_activity(self.row, comments, self.now, complete)
             self.p["activity"].signals["comments_read"] = True
+            self.maintainer_trap_comment = any(
+                isinstance(c, dict) and c.get("author_association") in MAINTAINER
+                and AGENT_SECRET_REQUEST.search(str(c.get("body") or "")[:300]) for c in comments)
             # Only the maintainers' and bounty bots' comments can state the listing's amount or rail;
             # anyone else's "$500 bounty" is a request or a claim, not an offer.
             extra = "\n".join(str((c or {}).get("body") or "")[:300] for c in comments if _trusted_comment(c))
@@ -1283,7 +1313,7 @@ STAGE2_CALLS = 3  # issue refresh + first page of comments + first page of timel
 def _bounty_bot(c) -> str | None:
     """The bounty platform whose bot wrote this comment, or None."""
     user = c.get("user") if isinstance(c, dict) and isinstance(c.get("user"), dict) else {}
-    if user.get("type") not in (None, "Bot"):
+    if user.get("type") != "Bot":
         return None
     return BOUNTY_BOTS.get(str(user.get("login") or "").lower())
 
@@ -1338,7 +1368,12 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     at = now.isoformat(timespec="seconds")
     all_rows = [r for r in scan["top"] if isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("url"), str)]
     # Coding bounties only; security programs (Immunefi) need a real finding and stay in triage-report.json.
-    rows = [r for r in all_rows if r.get("platform") == "github"]
+    rows_by_id = {}
+    for r in all_rows:
+        if r.get("platform") == "github":
+            id_ = r["id"].lower()
+            rows_by_id.setdefault(id_, dict(r, id=id_))
+    rows = list(rows_by_id.values())
     population = population_signals(rows)
     # Recursion over memory: listings still pending from earlier runs that discovery no longer
     # returns (they aged out of the search window) are re-evaluated instead of forgotten.
@@ -1404,8 +1439,7 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         if ev.last_step:
             memory.procedural.step(ev.last_step, spent, ev.done and bool(ev.vetoes()))
         news = ev.last_step == "repo" and ev.p["repo"].observed
-        if (ev.p["text"].signals.get("agent_secret_request") and _affiliated(ev.row)
-                and wm.note_trap(ev.owner, ev.source_row["id"])):
+        if (ev.owner_trap() and wm.note_trap(ev.owner, ev.source_row["id"])):
             news = True
         if news:
             for sib in by_repo.get(ev.repo, []) + by_owner.get(ev.owner.lower(), []):
@@ -1478,7 +1512,7 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     if traps:
         audit["reflection"].append(
             "%d listing(s) asked the solver to disclose its instructions or environment (a trap for AI agents): "
-            "vetoed, and their repositories are left out of discovery." % traps)
+            "vetoed individually; repository exclusions require independent population evidence." % traps)
     owner_traps = sum("owner_published_agent_traps" in d.rules for d in decisions)
     if owner_traps:
         audit["reflection"].append("%d listing(s) vetoed because their owner published agent traps elsewhere."
@@ -1574,24 +1608,26 @@ def consolidate(memory: Memory, evaluations: list, decisions: dict, now: datetim
             body = str((ev.row.get("signals") or {}).get("body_excerpt") or "")
             for ref in sorted({(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {ev.repo}):
                 kg.edge(lst, "references", repo_node(ref), now)
-            if "agent_prompt_injection" in rules and _affiliated(ev.row):
+            if "agent_prompt_injection" in rules and ev.owner_trap():
                 for entity in (r, o):
-                    kg.fact(entity, "agent_trap", d.id, now, ttl_days=90)
+                    kg.fact(entity, "authorized_agent_trap", d.id.lower(), now, ttl_days=90)
             if rules & set(POPULATION_VETOES):
                 kg.fact(r, "noise", d.id, now, ttl_days=30)
             if reward_evidence(ev.p, ev.row) == "cash" and not rules & NOT_AN_OFFER:
                 for entity in (r, o):
                     kg.fact(entity, "cash_offer", d.id, now, d.reward_usd or 0.0, ttl_days=60)
             act = ev.p["activity"].signals
-            if act.get("award_platform"):  # posted by the bounty platform itself
-                for entity in (r, o):
-                    kg.fact(entity, "awarded", d.id, now, act.get("award_usd") or 0.0, ttl_days=365)
+            if act.get("award_notice"):
+                # An award is an availability observation, not a verified owner-funded settlement.
+                kg.fact(lst, "award_notice", d.id.lower(), now, ttl_days=365)
         human = memory.pending_label(d.id)
         if human is not None:
-            examples.append((ev.features, human, FEEDBACK_WEIGHT))
-            memory.mark_trained(d.id, human, "feedback", at)
-            memory.clear_pending(d.id)
-        y = weak_label(d, reward_evidence(ev.p, ev.row))
+            if has_listing_text(ev.row):
+                examples.append((listing_features(ev.row), human, FEEDBACK_WEIGHT))
+                memory.mark_trained(d.id, human, "feedback", at)
+                memory.clear_pending(d.id)
+        # Never substitute a weak label for a pending human label.
+        y = weak_label(d, reward_evidence(ev.p, ev.row)) if human is None else None
         if y is not None:
             label, source = memory.trained_label(d.id)
             if source != "feedback" and label != y:  # a person's label is never overwritten by a rule's
@@ -1611,15 +1647,14 @@ def consolidate(memory: Memory, evaluations: list, decisions: dict, now: datetim
 POPULATION_VETOES = ("bulk_listing_repo", "bulk_listing_owner", "bounty_aggregator_repo", "bot_trap_repository",
                      "mirror_of_external_issue", "mirrored_listing")
 NOISE_REPO_MIN = 8  # listings in one scan before a repository can be excluded from discovery
-TRAP_VETOES = ("agent_prompt_injection", "bot_trap_repository")  # one such listing excludes its repository
 
 
 def noise_repositories(decisions: list, discovered_ids: set, outsider_ids: set = frozenset()) -> dict:
     """Repositories whose every discovered listing this run was vetoed as population noise
-    (bulk posting, aggregator, mirror, trap): repo -> (listings, main reason). A single trap listing
-    excludes its repository at once, unless someone outside the project posted it (outsider_ids):
-    an outsider's issue does not speak for the repository."""
-    per, traps = {}, {}
+    (bulk posting, aggregator, mirror, trap repository): repo -> (listings, main reason).
+    A trap in one issue is never sufficient to suppress a repository. Outsider-authored traps
+    also cannot contribute to population-based exclusions."""
+    per = {}
     for d in decisions:
         if d.id not in discovered_ids:
             continue
@@ -1630,19 +1665,12 @@ def noise_repositories(decisions: list, discovered_ids: set, outsider_ids: set =
         entry = per.setdefault(repo, [0, True, {}])
         entry[0] += 1
         kinds = [r.split("(")[0] for r in d.reasons if r.split("(")[0] in POPULATION_VETOES]
-        if d.decision != SKIP or not kinds:
+        if d.decision != SKIP or not kinds or ("agent_prompt_injection" in d.rules and d.id in outsider_ids):
             entry[1] = False
         for k in kinds[:1]:
             entry[2][k] = entry[2].get(k, 0) + 1
-        trap = next((r for r in d.reasons if r in TRAP_VETOES), None)
-        if trap == "agent_prompt_injection" and d.id in outsider_ids:
-            trap = None  # vetoed on its own; the repository is judged by its other listings
-        if trap:
-            traps[repo] = trap
-    out = {repo: (n, max(reasons, key=reasons.get)) for repo, (n, all_noise, reasons) in per.items()
-           if all_noise and n >= NOISE_REPO_MIN and reasons}
-    out.update({repo: (per[repo][0], reason) for repo, reason in traps.items()})
-    return out
+    return {repo: (n, max(reasons, key=reasons.get)) for repo, (n, all_noise, reasons) in per.items()
+            if all_noise and n >= NOISE_REPO_MIN and reasons}
 
 
 def discovery_yield(rows: list, decisions: list, query_stats) -> dict:

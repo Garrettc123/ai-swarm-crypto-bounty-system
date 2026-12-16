@@ -1,7 +1,7 @@
 """Declarative memory: a knowledge graph of owners, repositories, listings and payout rails.
 
 Nodes and edges record what the engine has seen. Facts are typed, sourced observations with an
-expiry: an agent trap seen in a repository, an award paid there, a person's own feedback. Before
+expiry: an attributable agent trap, a listing award notice, a person's own feedback. Before
 the symbolic rules run, the facts about a listing's repository and owner are retrieved into
 working memory, so what earlier runs (or sibling listings) learned can veto, warn or add trust.
 """

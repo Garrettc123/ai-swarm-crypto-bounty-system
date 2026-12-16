@@ -38,11 +38,11 @@ def deliberate(decision: dict, graph: dict, threshold: float) -> dict:
 
     # "Open and unassigned" needs this run's read of the issue itself: a later step (comments) can
     # succeed after the issue request failed, and stage progress alone does not say the read worked.
-    if act.get("state") == "closed":
+    if act.get("issue_refreshed") and act.get("state") == "closed":
         check("Open and unassigned", "no", "the issue is closed")
-    elif act.get("assigned"):
+    elif act.get("issue_refreshed") and act.get("assigned"):
         check("Open and unassigned", "no", "someone is assigned")
-    elif act.get("issue_refreshed"):
+    elif act.get("issue_refreshed") and act.get("state") == "open" and act.get("assigned") is False:
         check("Open and unassigned", "yes", "open, nobody assigned (read during this run)")
     elif (decision.get("stage_reached") or 1) >= 2:
         check("Open and unassigned", "unknown", "re-reading the issue failed; only the search snapshot was read")
@@ -53,7 +53,7 @@ def deliberate(decision: dict, graph: dict, threshold: float) -> dict:
     # lower bounds: enough to warn, never enough to clear.
     claims, open_prs = act.get("claims"), prs.get("open_prs")
     comments_complete = claims is not None and bool(act.get("observed"))
-    prs_complete = bool(prs.get("observed"))
+    prs_complete = open_prs is not None and bool(prs.get("observed"))
     if (claims or 0) > 1 or (open_prs or 0) > 0:
         check("Competition", "some", "%s, %s" % (_count(claims, comments_complete, "claim(s)", "claims not read"),
                                                  _count(open_prs, prs_complete, "open PR(s)", "linked PRs not read")))
@@ -78,22 +78,17 @@ def deliberate(decision: dict, graph: dict, threshold: float) -> dict:
     if repo.get("observed"):
         payer.append("%d stars, last push %s days ago" % (repo.get("stars", 0), repo.get("days_since_push")))
     paid = graph.get("paid_by_you") or 0
-    awards = graph.get("platform_awards")
-    if awards is None:  # graph signals from before platform awards were counted on their own
-        awards = max(0, (graph.get("payer_history") or 0) - paid)
     if paid:
         payer.append("you recorded %d payment(s) from this owner" % paid)
-    if awards:
-        payer.append("%d award(s) through a bounty platform on record for this owner" % awards)
     pushed = repo.get("days_since_push")
     healthy = bool(repo.get("observed")) and pushed is not None and pushed <= 60
-    # Only a payment the person recorded proves the owner pays; a platform's award notice makes it likely.
+    # An award notice is not proof that the repository owner funded or settled it.
     verdict = "proven" if paid else (
-        "likely" if awards or ((rail.get("rail") or rail.get("posted_by_maintainer")) and healthy) else "unproven")
+        "likely" if (rail.get("rail") or rail.get("posted_by_maintainer")) and healthy else "unproven")
     check("Will the payer pay", verdict, "; ".join(payer) or "no payout history or platform")
 
     if graph.get("owner_traps"):
-        check("Safe to work on", "caution", "%d other listing(s) by this owner's maintainers or contributors asked "
+        check("Safe to work on", "caution", "%d other listing(s) by this owner's maintainers asked "
               "agents for their instructions" % graph["owner_traps"])
     else:
         check("Safe to work on", "clear", "no trap, wallet or fee request; owner has no flagged listings")

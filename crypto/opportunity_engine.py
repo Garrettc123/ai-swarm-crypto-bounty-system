@@ -520,14 +520,14 @@ class Memory:
         return {"new": new, "updated": updated, "learned_from": len(examples), "total": int(total),
                 "pending": int(pending)}
 
-    def pending_label(self, id_: str):
-        """A person's label still waiting for this listing's text (1 = offer, 0 = not), or None."""
-        got = self.con.execute("SELECT outcome FROM feedback_log WHERE lower(id)=lower(?) AND pending=1 "
-                               "ORDER BY at DESC, rowid DESC LIMIT 1", (id_,)).fetchone()
-        return None if got is None else int(got[0] in ("paid", "real"))
+    def pending_labels(self, id_: str) -> list:
+        """Each unlearned outcome, ordered oldest first, as (feedback key, binary label)."""
+        return [(key, int(outcome in ("paid", "real"))) for key, outcome in self.con.execute(
+            "SELECT key,outcome FROM feedback_log WHERE lower(id)=lower(?) AND pending=1 "
+            "ORDER BY at, rowid", (id_,))]
 
-    def clear_pending(self, id_: str):
-        self.con.execute("UPDATE feedback_log SET pending=0 WHERE lower(id)=lower(?)", (id_,))
+    def clear_pending(self, key: str):
+        self.con.execute("UPDATE feedback_log SET pending=0 WHERE key=? AND pending=1", (key,))
 
     def pending_feedback(self) -> int:
         """Feedback lines still waiting for their listing's text."""
@@ -1620,14 +1620,15 @@ def consolidate(memory: Memory, evaluations: list, decisions: dict, now: datetim
             if act.get("award_notice"):
                 # An award is an availability observation, not a verified owner-funded settlement.
                 kg.fact(lst, "award_notice", d.id.lower(), now, ttl_days=365)
-        human = memory.pending_label(d.id)
-        if human is not None:
-            if has_listing_text(ev.row):
-                examples.append((listing_features(ev.row), human, FEEDBACK_WEIGHT))
-                memory.mark_trained(d.id, human, "feedback", at)
-                memory.clear_pending(d.id)
+        human = memory.pending_labels(d.id)
+        if human and has_listing_text(ev.row):
+            features = listing_features(ev.row)
+            for key, label in human:
+                examples.append((features, label, FEEDBACK_WEIGHT))
+                memory.mark_trained(d.id, label, "feedback", at)
+                memory.clear_pending(key)
         # Never substitute a weak label for a pending human label.
-        y = weak_label(d, reward_evidence(ev.p, ev.row)) if human is None else None
+        y = weak_label(d, reward_evidence(ev.p, ev.row)) if not human else None
         if y is not None:
             label, source = memory.trained_label(d.id)
             if source != "feedback" and label != y:  # a person's label is never overwritten by a rule's

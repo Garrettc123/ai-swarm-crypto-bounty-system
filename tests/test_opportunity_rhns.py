@@ -517,6 +517,38 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual((stats["new"], stats["applied_pending"], stats["pending"]), (0, 1, 0))
         self.assertTrue(any("waiting feedback label" in r for r in later["self_audit"]["reflection"]))
 
+    def test_multiple_pending_outcomes_are_learned_once_each(self):
+        mem = e.Memory(None)
+        r = good(9, owner="Acme", repo="New")
+        fb = [{"id": r["id"].lower(), "outcome": "real"},
+              {"id": r["id"], "outcome": "paid", "usd": 300.0}]
+        first = run([], memory=mem, feedback_entries=fb)
+        self.assertEqual(first["self_audit"]["learning"]["feedback"]["pending"], 2)
+        self.assertEqual(mem.model().positives, 0)
+        missing = run([row(9, "", "", labels=(), owner="Acme", repo="New")],
+                      memory=mem, feedback_entries=fb, now=NOW + timedelta(days=1))
+        self.assertEqual(missing["self_audit"]["learning"]["feedback"]["pending"], 2)
+        self.assertEqual(mem.model().positives, 0)
+        self.assertEqual(mem.model().negatives, 0)
+        later = run([r], memory=mem, feedback_entries=fb, now=NOW + timedelta(days=2))
+        stats = later["self_audit"]["learning"]["feedback"]
+        self.assertEqual((stats["new"], stats["applied_pending"], stats["pending"]), (0, 2, 0))
+        self.assertEqual(mem.model().positives, 2)
+        self.assertEqual(mem.trained_label(r["id"]), (1, "feedback"))
+        repeat = run([r], memory=mem, feedback_entries=fb, now=NOW + timedelta(days=3))
+        self.assertEqual(repeat["self_audit"]["learning"]["feedback"]["applied_pending"], 0)
+        self.assertEqual(mem.model().positives, 2)
+
+    def test_clear_pending_is_scoped_to_one_outcome(self):
+        mem = e.Memory(None)
+        lid = "github:acme/lib/issues/9"
+        fb = [{"id": lid, "outcome": "real"}, {"id": lid, "outcome": "paid", "usd": 300.0}]
+        mem.ingest_feedback(fb, NOW)
+        labels = mem.pending_labels(lid)
+        self.assertEqual(len(labels), 2)
+        mem.clear_pending(labels[0][0])
+        self.assertEqual(mem.pending_labels(lid), [labels[1]])
+
     def test_pending_feedback_does_not_train_on_a_row_without_text(self):
         mem = e.Memory(None)
         r = row(9, "", "", labels=())

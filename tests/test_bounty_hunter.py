@@ -109,7 +109,7 @@ class ScanLoopTests(unittest.TestCase):
             app=web.Application()
             app.router.add_get("/search",search)
             app.router.add_get("/immunefi",immunefi)
-        app.router.add_get("/directory",directory)
+            app.router.add_get("/directory",directory)
             runner=web.AppRunner(app)
             await runner.setup()
             sock=socket.socket()

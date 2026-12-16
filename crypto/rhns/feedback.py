@@ -70,12 +70,15 @@ def load(path) -> tuple:
     p = Path(path)
     if not p.is_file():
         return [], []
-    return parse_lines(p.read_text(encoding="utf-8").splitlines())
+    # Records end at the file's newlines only: str.splitlines() would also split inside a note that
+    # holds U+2028 or another Unicode line separator, which JSON leaves unescaped.
+    return parse_lines(p.read_text(encoding="utf-8").split("\n"))
 
 
 def entry_key(entry: dict) -> str:
-    """Identity of a feedback line: the same outcome for the same listing is learned from once."""
-    return hashlib.sha256(json.dumps({k: entry.get(k) for k in ("id", "outcome", "usd")},
+    """Identity of an observation: one listing (GitHub names ignore case) and one outcome. Recording
+    the same outcome again, say with the amount added, corrects it instead of counting twice."""
+    return hashlib.sha256(json.dumps({"id": str(entry.get("id") or "").lower(), "outcome": entry.get("outcome")},
                                      sort_keys=True).encode("utf-8")).hexdigest()
 
 

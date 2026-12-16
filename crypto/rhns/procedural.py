@@ -46,8 +46,9 @@ class ProceduralMemory:
                 "SELECT rule,fires,confirmed,contradicted,disagreements FROM rule_stats"):
             rules[rule] = {"fires": fires, "confirmed": conf, "contradicted": contra, "disagreements": dis,
                            "precision": round((conf + 1) / (conf + contra + 2), 2)}
-        review = sorted((r for r, s in rules.items() if s["contradicted"] >= 2 and s["precision"] < 0.5),
-                        key=lambda r: rules[r]["precision"])
+        # Review a rule once feedback contradicts it at least twice and more often than it confirms it.
+        review = sorted((r for r, s in rules.items() if s["contradicted"] >= 2 and s["contradicted"] > s["confirmed"]),
+                        key=lambda r: (rules[r]["confirmed"] - rules[r]["contradicted"], r))
         steps = {step: {"expansions": n, "calls": calls, "vetoes": v,
                         "veto_rate": round(v / n, 2) if n else 0.0, "calls_per_expansion": round(calls / n, 2) if n else 0.0}
                  for step, n, calls, v in self.con.execute("SELECT step,expansions,calls,vetoes FROM step_stats")}

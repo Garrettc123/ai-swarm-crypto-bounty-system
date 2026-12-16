@@ -804,7 +804,7 @@ class DiscoveryFeedbackTests(unittest.TestCase):
         md = e.markdown(result)
         self.assertIn("### Discovery", md)
         self.assertIn("1208 matches, 300 fetched (truncated) · 5 noise repositories left out", md)
-        self.assertIn("Left out of this scan: d/tmplpath", md)
+        self.assertIn("Left out of the searches that ran (each query's count above): d/tmplpath", md)
 
 
 if __name__ == "__main__":

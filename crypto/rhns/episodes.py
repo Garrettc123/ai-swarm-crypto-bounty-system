@@ -11,15 +11,23 @@ KEEP = 400  # about a year of daily runs plus reruns
 class Episodes:
     def __init__(self, con):
         self.con = con
-        con.execute("CREATE TABLE IF NOT EXISTS episodes (at TEXT PRIMARY KEY, summary TEXT)")
+        cols = [r[1] for r in con.execute("PRAGMA table_info(episodes)")]
+        if cols and "run" not in cols:
+            # Older layout keyed by time: two runs in the same second overwrote each other.
+            con.execute("ALTER TABLE episodes RENAME TO episodes_old")
+        con.execute("CREATE TABLE IF NOT EXISTS episodes (run INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, summary TEXT)")
+        if cols and "run" not in cols:
+            con.execute("INSERT INTO episodes (at, summary) SELECT at, summary FROM episodes_old ORDER BY at")
+            con.execute("DROP TABLE episodes_old")
 
     def record(self, at: str, summary: dict):
-        self.con.execute("INSERT OR REPLACE INTO episodes (at, summary) VALUES (?,?)",
-                         (at, json.dumps(summary, sort_keys=True)))
+        self.con.execute("INSERT INTO episodes (at, summary) VALUES (?,?)", (at, json.dumps(summary, sort_keys=True)))
 
     def recent(self, before: str, n: int = 7) -> list:
+        """The last n runs recorded up to `before` (this run is recorded after it reads them)."""
         out = []
-        for (raw,) in self.con.execute("SELECT summary FROM episodes WHERE at<? ORDER BY at DESC LIMIT ?", (before, n)):
+        for (raw,) in self.con.execute("SELECT summary FROM episodes WHERE at<=? ORDER BY at DESC, run DESC LIMIT ?",
+                                       (before, n)):
             try:
                 s = json.loads(raw)
             except ValueError:
@@ -53,7 +61,8 @@ class Episodes:
 
     def forget(self) -> int:
         return self.con.execute(
-            "DELETE FROM episodes WHERE at NOT IN (SELECT at FROM episodes ORDER BY at DESC LIMIT ?)", (KEEP,)).rowcount
+            "DELETE FROM episodes WHERE run NOT IN (SELECT run FROM episodes ORDER BY at DESC, run DESC LIMIT ?)",
+            (KEEP,)).rowcount
 
     def count(self) -> int:
         return int(self.con.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])

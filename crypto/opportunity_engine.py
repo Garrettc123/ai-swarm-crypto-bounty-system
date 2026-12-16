@@ -149,19 +149,27 @@ FUNDING_REQUEST = re.compile(
     r"(\bbounty\s+(?:scope\s+)?request\b|\brequest(?:ing)?\s+(?:a\s+)?bounty\b"
     r"|\bwould\s+you\s+(?:be\s+willing\s+to\s+)?(?:fund|sponsor|pay|offer|approve|attach)\b[^\n]{0,60}\bbount"
     r"|\bproposed\s+paid\s+scope\b|\bnot\s+automatically\s+a\s+paid\s+bounty\b)", re.I)
-# Comment authors whose amounts count as the listing's own: maintainers and bounty-platform bots.
-BOT_LOGIN = re.compile(r"\[bot\]$", re.I)
+# Comment authors whose amounts count as the listing's own: maintainers and the bots of recognised
+# bounty platforms. A GitHub App posts as "<app-slug>[bot]", a name no user account can take, so
+# the login identifies the platform. Add a platform here only once its App's login is confirmed.
+BOUNTY_BOTS = {
+    "algora-pbc[bot]": "algora",   # github.com/apps/algora-pbc
+    "opirebot[bot]": "opire",      # github.com/apps/opirebot (docs.opire.dev/overview/install-bot)
+}
 CLAIM_COMMENT = re.compile(
     r"(^\s*/attempt\b|/opire\s+try|^\s*/claim\b|i\s+would\s+like\s+to\s+(work|reserve|take|claim)|"
     r"can\s+i\s+(work|take|pick)|assign\s+(this\s+|it\s+)?to\s+me|i'?m\s+working\s+on|"
     r"i\s+will\s+work\s+on|working\s+on\s+(this|it)\b|let\s+me\s+(take|work))",
     re.I | re.M,
 )
-# A maintainer's or bounty bot's notice that the bounty was already paid ("@x has been awarded $50").
+# A notice that the bounty already went to someone ("🎉🎈 @dev has been awarded $50 by Acme! 🎈🎊").
+# Affirmative only: it must name who received it, so "Nobody has been awarded the bounty yet" or
+# "the bounty will be awarded once merged" is not a notice.
+_HANDLE = r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
 AWARD_NOTICE = re.compile(
-    r"(\b(?:has|have)\s+been\s+(?:awarded|rewarded|paid(?:\s+out)?)\b"
-    r"|\bbounty\s+(?:was\s+|has\s+been\s+)?(?:awarded|paid\s+out)\b"
-    r"|\bawarded\s+(?:the\s+)?bounty\b)", re.I)
+    r"(%s\s+(?:has|have)\s+been\s+(?:awarded|rewarded|paid)\b"
+    r"|\b(?:bounty|reward)\s+(?:was|has\s+been)\s+(?:awarded|paid(?:\s+out)?)\s+to\s+%s"
+    r"|\bawarded\s+(?:the\s+)?(?:bounty|reward)\s+to\s+%s)" % (_HANDLE, _HANDLE, _HANDLE), re.I)
 TOKEN_TITLE = re.compile(r"\[\s*\d[\d,.]*\s*([A-Za-z]{2,6})\s*\]")
 CASH_TICKERS = {"usd", "usdc", "usdt", "dai", "eur", "gbp", "btc", "sats", "sat", "eth"}
 AGGREGATOR_REPO = re.compile(r"bount(y|ies)", re.I)
@@ -177,6 +185,10 @@ RAILS = (
     ("issuehunt", re.compile(r"issuehunt", re.I)),
 )
 MAINTAINER = {"OWNER", "MEMBER", "COLLABORATOR"}
+# Issue authors whose listings speak for the project: maintainers and past contributors. A trap posted
+# by anyone else is vetoed on its own but says nothing about the owner (live scan 2026-12-15: all 20
+# trap listings came from one CONTRIBUTOR account, so maintainers alone would miss the campaign).
+AFFILIATED = MAINTAINER | {"CONTRIBUTOR"}
 # A listing that says it copies another repository's issue ("Source URL: <other repo issue>").
 MIRROR_MARKER = re.compile(r"(source\s*url|original\s*(link|issue|url)|原始链接|mirror(ed)?\s*(of|from|notice)|\bmirror\b)", re.I)
 ANY_ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/issues/\d+")
@@ -335,8 +347,11 @@ class Memory:
         # Which label each listing last taught the model, so a listing seen every day is learned from once.
         self.con.execute("CREATE TABLE IF NOT EXISTS model_examples (id TEXT PRIMARY KEY, label INTEGER, source TEXT, at TEXT)")
         # Each feedback line once, with what the engine had said about the listing (for calibration).
+        # pending=1: the listing's text was not in memory yet, so the label waits for its next scan.
         self.con.execute("CREATE TABLE IF NOT EXISTS feedback_log (key TEXT PRIMARY KEY, id TEXT, outcome TEXT, "
-                         "usd REAL, at TEXT, engine_decision TEXT, engine_p_offer REAL)")
+                         "usd REAL, at TEXT, engine_decision TEXT, engine_p_offer REAL, pending INTEGER DEFAULT 0)")
+        if "pending" not in {r[1] for r in self.con.execute("PRAGMA table_info(feedback_log)")}:
+            self.con.execute("ALTER TABLE feedback_log ADD COLUMN pending INTEGER DEFAULT 0")
         self._model = None
         # Discovery feedback: repositories whose every listing was population noise. The scanner
         # leaves them out of its next searches, so truncated result pages reach new repositories.
@@ -441,43 +456,82 @@ class Memory:
                          (id_, label, source, at))
 
     # ---- recursion over outcomes: a person's feedback ---------------------------------
+    def canonical_id(self, id_: str) -> str:
+        """The listing as the scanner stored it. GitHub owner and repository names ignore case, so
+        feedback typed as acme/lib matches the stored Acme/Lib listing."""
+        got = self.con.execute("SELECT id FROM listing_memory WHERE lower(id)=lower(?) ORDER BY last_seen DESC LIMIT 1",
+                               (id_,)).fetchone()
+        return got[0] if got else id_
+
     def ingest_feedback(self, entries: list, now: datetime) -> dict:
-        """Learn from feedback lines not seen before: facts in the knowledge graph (an owner who paid,
-        a scam), confirmation or contradiction of the rules that vetoed the listing, and a strong label
-        for the learned layer when the listing's text is still in memory."""
+        """Learn from feedback not seen before: facts in the knowledge graph (an owner who paid, a scam),
+        confirmation or contradiction of the rules that judged the listing an offer or not, and a strong
+        label for the learned layer, kept pending until the listing's text is in memory. The same
+        outcome for the same listing is one observation; a later line can only correct its amount."""
         at = now.isoformat(timespec="seconds")
-        model, examples, new = self.model(), [], 0
+        model, examples, new, updated = self.model(), [], 0, 0
         for e in entries:
             key = feedback_io.entry_key(e)
-            if self.con.execute("SELECT 1 FROM feedback_log WHERE key=?", (key,)).fetchone():
+            id_ = self.canonical_id(e["id"])
+            owner, repo = id_.split(":", 1)[1].rsplit("/issues/", 1)[0].split("/", 1)
+            ttl = 730 if e["outcome"] == "paid" else 365
+            source = "feedback:" + id_.lower()
+            entities = (listing_node(id_), repo_node(owner + "/" + repo), owner_node(owner))
+            got = self.con.execute("SELECT usd FROM feedback_log WHERE key=?", (key,)).fetchone()
+            if got is not None:
+                if e.get("usd") is not None and got[0] != e["usd"]:
+                    self.con.execute("UPDATE feedback_log SET usd=? WHERE key=?", (e["usd"], key))
+                    for entity in entities:
+                        self.graph.fact(entity, e["outcome"], source, now, e["usd"], ttl)
+                    updated += 1
                 continue
             new += 1
+            label = 1 if e["outcome"] in ("paid", "real") else 0
+            row = self.row_for(id_)
             said = self.con.execute("SELECT last_decision,last_p_offer FROM listing_memory WHERE id=?",
-                                    (e["id"],)).fetchone() or (None, None)
-            self.con.execute("INSERT INTO feedback_log (key,id,outcome,usd,at,engine_decision,engine_p_offer) "
-                             "VALUES (?,?,?,?,?,?,?)", (key, e["id"], e["outcome"], e.get("usd"), at, *said))
-            owner, repo = e["id"].split(":", 1)[1].split("/issues/")[0].split("/", 1)
-            ttl = 730 if e["outcome"] == "paid" else 365
-            for entity in (listing_node(e["id"]), repo_node(owner + "/" + repo), owner_node(owner)):
-                self.graph.fact(entity, e["outcome"], "feedback:" + e["id"], now, e.get("usd") or 1.0, ttl)
-            verdict = self.verdict(e["id"])
-            if verdict and verdict[0] == SKIP and verdict[1]:
-                self.procedural.feedback(verdict[1], confirmed=e["outcome"] in ("not_real", "scam"))
-            row = self.row_for(e["id"])
+                                    (id_,)).fetchone() or (None, None)
+            self.con.execute("INSERT INTO feedback_log (key,id,outcome,usd,at,engine_decision,engine_p_offer,pending) "
+                             "VALUES (?,?,?,?,?,?,?,?)",
+                             (key, id_, e["outcome"], e.get("usd"), at, *said, int(row is None)))
+            for entity in entities:
+                self.graph.fact(entity, e["outcome"], source, now, e.get("usd") or 1.0, ttl)
+            verdict = self.verdict(id_)
+            judged = [r for r in (verdict[1] if verdict and verdict[0] == SKIP else []) if r in FEEDBACK_JUDGES]
+            if judged:
+                # Whether the offer was real says nothing about availability rules (closed, assigned,
+                # already awarded): only the rules that judged it an offer or not are confirmed or contradicted.
+                self.procedural.feedback(judged, confirmed=e["outcome"] in ("not_real", "scam"))
             if row is not None:
-                label = 1 if e["outcome"] in ("paid", "real") else 0
                 examples.append((listing_features(row), label, FEEDBACK_WEIGHT))
-                self.mark_trained(e["id"], label, "feedback", at)
+                self.mark_trained(id_, label, "feedback", at)
         if examples:
             model.fit(examples, epochs=3)
             self.save_model(model)
-        total = int(self.con.execute("SELECT COUNT(*) FROM feedback_log").fetchone()[0])
-        return {"new": new, "learned_from": len(examples), "total": total}
+        total, pending = self.con.execute("SELECT COUNT(*), COALESCE(SUM(pending),0) FROM feedback_log").fetchone()
+        return {"new": new, "updated": updated, "learned_from": len(examples), "total": int(total),
+                "pending": int(pending)}
+
+    def pending_label(self, id_: str):
+        """A person's label still waiting for this listing's text (1 = offer, 0 = not), or None."""
+        got = self.con.execute("SELECT outcome FROM feedback_log WHERE lower(id)=lower(?) AND pending=1 "
+                               "ORDER BY at DESC, rowid DESC LIMIT 1", (id_,)).fetchone()
+        return None if got is None else int(got[0] in ("paid", "real"))
+
+    def clear_pending(self, id_: str):
+        self.con.execute("UPDATE feedback_log SET pending=0 WHERE lower(id)=lower(?)", (id_,))
+
+    def pending_feedback(self) -> int:
+        """Feedback lines still waiting for their listing's text."""
+        return int(self.con.execute("SELECT COALESCE(SUM(pending),0) FROM feedback_log").fetchone()[0])
 
     def calibration(self) -> dict:
         """How the engine's verdicts held up against a person's outcomes: for listings it sent to a
         person, the share that were real; and the learned layer's Brier score where it had a view."""
-        rows = list(self.con.execute("SELECT engine_decision,outcome,engine_p_offer FROM feedback_log"))
+        latest = {}  # one observation per listing: its most recent outcome
+        for lid, d, o, p in self.con.execute("SELECT lower(id),engine_decision,outcome,engine_p_offer FROM feedback_log "
+                                             "ORDER BY at, rowid"):
+            latest[lid] = (d, o, p)
+        rows = list(latest.values())
         sent = [o for d, o, _ in rows if d in (PURSUE_NOW, NEEDS_HUMAN)]
         good = sum(o in ("paid", "real") for o in sent)
         scored = [(p, 1.0 if o in ("paid", "real") else 0.0) for _, o, p in rows if p is not None]
@@ -560,6 +614,7 @@ class WorkingMemory:
             return (facts.get(kind) or {}).get("count", 0)
 
         return {"owner_traps": len(traps), "payer_history": n(of, "awarded") + n(of, "paid"),
+                "paid_by_you": n(of, "paid"), "platform_awards": n(of, "awarded"),
                 "flagged_scam": n(of, "scam"),
                 "listing_feedback": next((k for k in ("scam", "not_real", "paid", "real") if n(lf, k)), None),
                 "repo_noise": n(rf, "noise"), "repo_cash_offers": n(rf, "cash_offer")}
@@ -640,7 +695,7 @@ def perceive_text(row: dict, extra_text: str = "") -> Perception:
     text = title + "\n" + body + "\n" + extra_text
     offers = offered_amounts(title, body, extra_text)
     usd = [o["usd"] for o in offers if o["usd"] is not None]
-    cash_stated = bool(offers) or isinstance(row.get("reward_max_usd"), (int, float))
+    cash_stated = bool(offers) or structured_reward(row) is not None
     m = ISSUE_URL.fullmatch(str(row.get("url") or ""))
     own_repo = (m[1] + "/" + m[2]).lower() if m else ""
     external = {(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {own_repo}
@@ -706,7 +761,7 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
         count = sig.get("comments")
         return Perception("activity", False, {"comment_count": count if isinstance(count, int) else None,
                                               "assigned": assigned, "state": sig.get("state")})
-    claims, maintainer_replies, last_claim, award, award_usd = 0, 0, None, False, None
+    claims, maintainer_replies, last_claim, award, award_usd, award_platform = 0, 0, None, False, None, None
     for c in comments:
         body = str((c or {}).get("body") or "")
         if CLAIM_COMMENT.search(body):
@@ -714,8 +769,11 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
             last_claim = (c or {}).get("created_at") or last_claim
         if (c or {}).get("author_association") in MAINTAINER:
             maintainer_replies += 1
-        if _trusted_comment(c) and AWARD_NOTICE.search(body):
+        if _trusted_comment(c) and AWARD_NOTICE.search(CODE_SPAN.sub(" ", body)):
+            # Ends this listing either way; only a bounty platform's own notice counts as payment
+            # history for the owner (a maintainer's word is not a settlement).
             award = True
+            award_platform = _bounty_bot(c) or award_platform
             amount = re.search(_AMOUNT, CODE_SPAN.sub(" ", body), re.I)
             award_usd = _usd(amount.group(0)) if amount else award_usd
     return Perception("activity", complete, {
@@ -726,6 +784,7 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
         "state": sig.get("state"),
         "last_claim_at": last_claim,
         "award_notice": award,
+        "award_platform": award_platform,
         "award_usd": award_usd,
     })
 
@@ -820,10 +879,21 @@ def population_signals(rows: list) -> dict:
 BULK_LISTINGS = 6  # listings from one repo (or one owner across repos) in a single scan
 
 
+def structured_reward(row: dict):
+    """A reward the source states as data (a platform API's amount field), or None. For a GitHub
+    issue, the scanner's reward_max_usd is only its own regex guess at the text, made without the
+    checks offered_amounts() applies (code quotations, reward context, program totals), so the
+    engine's reading of the text is the only evidence there."""
+    reward = row.get("reward_max_usd")
+    if row.get("platform") == "github" or not isinstance(reward, (int, float)) or isinstance(reward, bool):
+        return None
+    return reward
+
+
 def reward_evidence(p: dict, row: dict) -> str:
     """How strongly the listing shows that cash is on offer: "cash" (an amount is stated),
     "rail" (a known paying bounty platform), "label" (a bounty label only) or "none"."""
-    if p["text"].signals.get("cash_stated") or isinstance(row.get("reward_max_usd"), (int, float)):
+    if p["text"].signals.get("cash_stated"):
         return "cash"
     if p["rail"].signals.get("rail"):
         return "rail"
@@ -834,10 +904,8 @@ def reward_evidence(p: dict, row: dict) -> str:
 
 def reward_usd(row: dict, p: dict):
     """The listing's own structured reward, else the largest amount offered in its text."""
-    reward = row.get("reward_max_usd")
-    if isinstance(reward, (int, float)) and not isinstance(reward, bool):
-        return reward
-    return p["text"].signals.get("offered_usd")
+    reward = structured_reward(row)
+    return reward if reward is not None else p["text"].signals.get("offered_usd")
 
 
 def listing_features(row: dict) -> dict:
@@ -871,9 +939,10 @@ def symbolic_vetoes(p: dict, row: dict, own_owners: set, population: dict | None
         vetoes.append("you_were_paid_for_it")
     if g.get("flagged_scam"):
         vetoes.append("owner_marked_scam_by_you")
-    # Knowledge graph, multi-hop: an owner whose other listings asked agents for their instructions is
-    # not trusted anywhere, unless it has paid bounties before (one-off wording is not a pattern).
-    if (g.get("owner_traps", 0) >= OWNER_TRAP_MIN and not g.get("payer_history")
+    # Knowledge graph, multi-hop: an owner whose people posted listings that asked agents for their
+    # instructions is not trusted anywhere, unless it has paid you before (your own record, not a
+    # platform's notice). One trap listing is not a pattern; the trap listing itself is vetoed below.
+    if (g.get("owner_traps", 0) >= OWNER_TRAP_MIN and not g.get("paid_by_you")
             and not t.get("agent_secret_request")):
         vetoes.append("owner_published_agent_traps(%d)" % g["owner_traps"])
     known_rail = bool(p["rail"].signals.get("rail"))
@@ -1066,6 +1135,7 @@ class Evaluation:
         self._perceive_text()
         self.p["activity"] = perceive_activity(row, None, now)
         self.stage, self.steps_done, self.calls, self.last_step = 1, 0, 0, None
+        self.issue_refreshed = False
         m = ISSUE_URL.fullmatch(row.get("url") or "")
         self.owner, self.name, self.number = m.groups() if m else (None, None, None)
         self.repo = (self.owner + "/" + self.name).lower() if m else None
@@ -1086,8 +1156,17 @@ class Evaluation:
         return symbolic_vetoes(self.p, self.row, self.own_owners, self.population, self.graph)
 
     def decision(self) -> Decision:
+        # Deliberation states "open, nobody assigned" only after the issue itself was read this run.
+        self.p["activity"].signals["issue_refreshed"] = self.issue_refreshed
         return decide(self.row, self.p, self.now, self.own_owners, self.stage, self.memory_rec, self.population,
                       self.graph, self.neural)
+
+    def settle(self):
+        """Before the final decision: re-read working memory, so owner knowledge learned late in the
+        search (traps found through a sibling's comments) also applies to listings that finished
+        earlier. No API calls."""
+        if self.wm is not None:
+            self.graph = self.wm.signals(self.source_row)
 
     def refresh_knowledge(self) -> bool:
         """Re-read the graph signals (a sibling may have taught working memory something). True if
@@ -1145,6 +1224,7 @@ class Evaluation:
         # keeps everything already observed.
         issue = reader.get("%s/issues/%s" % (self._base, self.number))
         if isinstance(issue, dict):
+            self.issue_refreshed = True
             self.row = refresh_row(self.row, issue)
             self._perceive_text()
             self.p["activity"] = perceive_activity(self.row, None, self.now)
@@ -1159,7 +1239,7 @@ class Evaluation:
             self.p["activity"].signals["comments_read"] = True
             # Only the maintainers' and bounty bots' comments can state the listing's amount or rail;
             # anyone else's "$500 bounty" is a request or a claim, not an offer.
-            extra = " ".join(str((c or {}).get("body") or "")[:300] for c in comments if _trusted_comment(c))
+            extra = "\n".join(str((c or {}).get("body") or "")[:300] for c in comments if _trusted_comment(c))
             self._perceive_text(extra)
 
     def _step_timeline(self, reader):
@@ -1188,12 +1268,23 @@ def evaluate(row: dict, reader: GitHubReader | None, now: datetime, own_owners: 
 STAGE2_CALLS = 3  # issue refresh + first page of comments + first page of timeline
 
 
+def _bounty_bot(c) -> str | None:
+    """The bounty platform whose bot wrote this comment, or None."""
+    user = c.get("user") if isinstance(c, dict) and isinstance(c.get("user"), dict) else {}
+    if user.get("type") not in (None, "Bot"):
+        return None
+    return BOUNTY_BOTS.get(str(user.get("login") or "").lower())
+
+
 def _trusted_comment(c) -> bool:
     if not isinstance(c, dict):
         return False
-    user = c.get("user") if isinstance(c.get("user"), dict) else {}
-    return (c.get("author_association") in MAINTAINER or user.get("type") == "Bot"
-            or bool(BOT_LOGIN.search(str(user.get("login") or ""))))
+    return c.get("author_association") in MAINTAINER or _bounty_bot(c) is not None
+
+
+def _affiliated(row: dict) -> bool:
+    """The listing's author speaks for the project (see AFFILIATED)."""
+    return (row.get("signals") or {}).get("author_association") in AFFILIATED
 
 
 def refresh_row(row: dict, issue: dict) -> dict:
@@ -1240,6 +1331,7 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     # Recursion over memory: listings still pending from earlier runs that discovery no longer
     # returns (they aged out of the search window) are re-evaluated instead of forgotten.
     rechecks = memory.pending({r["id"] for r in rows}, now)
+    recheck_ids = {r["id"] for r in rechecks}
     rows = rows + rechecks
     # Recursion over outcomes: a person's feedback is learned before anything is decided.
     feedback_stats = memory.ingest_feedback(feedback or [], now)
@@ -1250,7 +1342,7 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     # count against its other listings whatever order they come in.
     for r in rows:
         m = ISSUE_URL.fullmatch(r["url"])
-        if m and perceive_text(r).signals.get("agent_secret_request"):
+        if m and _affiliated(r) and perceive_text(r).signals.get("agent_secret_request"):
             wm.note_trap(m[1], r["id"])
     # Perception (stage 1, free), retrieval from long-term memory, rules and the learned layer.
     evaluations = []
@@ -1300,7 +1392,8 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         if ev.last_step:
             memory.procedural.step(ev.last_step, spent, ev.done and bool(ev.vetoes()))
         news = ev.last_step == "repo" and ev.p["repo"].observed
-        if ev.p["text"].signals.get("agent_secret_request") and wm.note_trap(ev.owner, ev.source_row["id"]):
+        if (ev.p["text"].signals.get("agent_secret_request") and _affiliated(ev.row)
+                and wm.note_trap(ev.owner, ev.source_row["id"])):
             news = True
         if news:
             for sib in by_repo.get(ev.repo, []) + by_owner.get(ev.owner.lower(), []):
@@ -1314,6 +1407,7 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     enriched, deadline_hit = sstats["started"], sstats["deadline_hit"]
     decisions, by_id = [], {}
     for ev in evaluations:
+        ev.settle()
         d = ev.decision()
         memory.remember(d, d.modalities["activity"].get("claims"), at, ev.source_row)
         decisions.append(d)
@@ -1322,10 +1416,14 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
     for d in decisions:
         if d.decision != SKIP:
             d.deliberation = deliberation.deliberate(d.as_dict(), d.graph, PURSUE_AT)
-    noise = noise_repositories(decisions, {r["id"] for r in rows} - {r["id"] for r in rechecks})
+    noise = noise_repositories(decisions, {r["id"] for r in rows} - {r["id"] for r in rechecks},
+                               {ev.source_row["id"] for ev in evaluations if not _affiliated(ev.row)})
     memory.exclude_repos(noise, now)
     # Learn and consolidate: episodic -> declarative and procedural memory; then forget what is stale.
     learning = consolidate(memory, evaluations, by_id, now)
+    still_pending = memory.pending_feedback()
+    feedback_stats["applied_pending"] = feedback_stats["pending"] - still_pending
+    feedback_stats["pending"] = still_pending
     forgotten = memory.forget(now)
     decisions.sort(key=lambda d: (DECISION_ORDER[d.decision], -d.score))
     counts = {k: sum(d.decision == k for d in decisions) for k in DECISION_ORDER}
@@ -1347,7 +1445,8 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
         "noise_ratio": round(counts[SKIP] / len(rows), 3) if rows else 0.0,
         "mean_confidence_actionable": round(sum(d.confidence for d in actionable) / len(actionable), 3) if actionable else None,
         "skip_reasons": dict(sorted(skip_reasons.items(), key=lambda kv: -kv[1])),
-        "discovery": discovery_yield(rows, decisions, scan.get("query_stats")),
+        # Today's yield per query: remembered listings re-checked from memory are not today's results.
+        "discovery": discovery_yield([r for r in rows if r["id"] not in recheck_ids], decisions, scan.get("query_stats")),
         "excluded_from_discovery": [r for r in (scan.get("excluded_repos") if isinstance(scan.get("excluded_repos"), list)
                                                 else []) if isinstance(r, str)][:20],
         "search": {**sstats, **wm.stats},
@@ -1374,6 +1473,15 @@ def run(scan: dict, reader: GitHubReader | None, memory: Memory, own_owners: set
                                    % owner_traps)
     if feedback_stats["new"]:
         audit["reflection"].append("Learned from %d new feedback line(s)." % feedback_stats["new"])
+    if feedback_stats["updated"]:
+        audit["reflection"].append("Corrected the amount on %d feedback line(s); nothing was learned twice."
+                                   % feedback_stats["updated"])
+    if feedback_stats["applied_pending"]:
+        audit["reflection"].append("Applied %d waiting feedback label(s) to listings seen for the first time."
+                                   % feedback_stats["applied_pending"])
+    if feedback_stats["pending"]:
+        audit["reflection"].append("%d feedback line(s) wait for listings the engine has not seen yet; each is "
+                                   "learned when its listing appears." % feedback_stats["pending"])
     if procedural["rules_to_review"]:
         audit["reflection"].append("Your feedback contradicts these rules more often than it confirms them; review: "
                                    + ", ".join(procedural["rules_to_review"]) + ".")
@@ -1417,6 +1525,9 @@ OFFER_TAKEN = frozenset(("issue_closed", "already_assigned", "crowded", "open_pr
                          "archived_repository", "bounty_already_awarded", "you_were_paid_for_it"))
 # Content rules the learned layer may question (a person's own verdicts are never second-guessed).
 REVIEWABLE = NOT_AN_OFFER - {"you_marked_it_not_real", "you_marked_it_scam", "owner_marked_scam_by_you"}
+# Rules a person's outcome can confirm or contradict: those that judged whether a genuine paid offer
+# exists or will be paid. Availability rules (OFFER_TAKEN) are not about the offer being real.
+FEEDBACK_JUDGES = REVIEWABLE | {"low_trust_repo", "implausible_reward_for_repo_size"}
 
 
 def weak_label(d: Decision, evidence: str):
@@ -1451,7 +1562,7 @@ def consolidate(memory: Memory, evaluations: list, decisions: dict, now: datetim
             body = str((ev.row.get("signals") or {}).get("body_excerpt") or "")
             for ref in sorted({(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {ev.repo}):
                 kg.edge(lst, "references", repo_node(ref), now)
-            if "agent_prompt_injection" in rules:
+            if "agent_prompt_injection" in rules and _affiliated(ev.row):
                 for entity in (r, o):
                     kg.fact(entity, "agent_trap", d.id, now, ttl_days=90)
             if rules & set(POPULATION_VETOES):
@@ -1460,9 +1571,14 @@ def consolidate(memory: Memory, evaluations: list, decisions: dict, now: datetim
                 for entity in (r, o):
                     kg.fact(entity, "cash_offer", d.id, now, d.reward_usd or 0.0, ttl_days=60)
             act = ev.p["activity"].signals
-            if act.get("award_notice"):
+            if act.get("award_platform"):  # posted by the bounty platform itself
                 for entity in (r, o):
                     kg.fact(entity, "awarded", d.id, now, act.get("award_usd") or 0.0, ttl_days=365)
+        human = memory.pending_label(d.id)
+        if human is not None:
+            examples.append((ev.features, human, FEEDBACK_WEIGHT))
+            memory.mark_trained(d.id, human, "feedback", at)
+            memory.clear_pending(d.id)
         y = weak_label(d, reward_evidence(ev.p, ev.row))
         if y is not None:
             label, source = memory.trained_label(d.id)
@@ -1486,9 +1602,11 @@ NOISE_REPO_MIN = 8  # listings in one scan before a repository can be excluded f
 TRAP_VETOES = ("agent_prompt_injection", "bot_trap_repository")  # one such listing excludes its repository
 
 
-def noise_repositories(decisions: list, discovered_ids: set) -> dict:
+def noise_repositories(decisions: list, discovered_ids: set, outsider_ids: set = frozenset()) -> dict:
     """Repositories whose every discovered listing this run was vetoed as population noise
-    (bulk posting, aggregator, mirror, trap): repo -> (listings, main reason)."""
+    (bulk posting, aggregator, mirror, trap): repo -> (listings, main reason). A single trap listing
+    excludes its repository at once, unless someone outside the project posted it (outsider_ids):
+    an outsider's issue does not speak for the repository."""
     per, traps = {}, {}
     for d in decisions:
         if d.id not in discovered_ids:
@@ -1505,6 +1623,8 @@ def noise_repositories(decisions: list, discovered_ids: set) -> dict:
         for k in kinds[:1]:
             entry[2][k] = entry[2].get(k, 0) + 1
         trap = next((r for r in d.reasons if r in TRAP_VETOES), None)
+        if trap == "agent_prompt_injection" and d.id in outsider_ids:
+            trap = None  # vetoed on its own; the repository is judged by its other listings
         if trap:
             traps[repo] = trap
     out = {repo: (n, max(reasons, key=reasons.get)) for repo, (n, all_noise, reasons) in per.items()
@@ -1618,8 +1738,8 @@ def _cognition_lines(audit: dict) -> list:
                  model.get("examples", 0), model.get("positives", 0), model.get("negatives", 0),
                  "mature, so it may send a PURSUE_NOW to a person" if model.get("mature")
                  else "still learning, so it does not change decisions yet", learn.get("trained_on_this_run", 0)),
-             "- Feedback: %d new, %d in total%s" % (
-                 fb.get("new", 0), fb.get("total", 0),
+             "- Feedback: %d new, %d corrected, %d waiting for their listing, %d in total%s" % (
+                 fb.get("new", 0), fb.get("updated", 0), fb.get("pending", 0), fb.get("total", 0),
                  " · %d of %d listings sent to you were real" % (cal["sent_and_real"], cal["sent_to_person"])
                  if cal.get("sent_to_person") else ""),
              "- Evidence search: %d step(s) over %d listing(s) · %d repository read(s) reused · "
@@ -1651,7 +1771,8 @@ def _discovery_lines(discovery: dict, excluded: list, next_excluded: list) -> li
             parts.append("%d noise repositories left out" % s["excluded_repos"])
         lines.append("- %s: %s" % (_cell(name), " · ".join(parts)))
     if excluded:
-        lines += ["", "Left out of this scan: " + ", ".join(_cell(r) for r in excluded)]
+        lines += ["", "Left out of the searches that ran (each query's count above): " +
+                  ", ".join(_cell(r) for r in excluded)]
     if next_excluded:
         lines += ["", "Recorded as noise for the next scans (every listing vetoed): " +
                   ", ".join(_cell(r) for r in next_excluded[:12])]

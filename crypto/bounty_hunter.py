@@ -263,9 +263,10 @@ class CryptoBountyHunter:
                             plain=github_queries(today)
                             for n,q in enumerate(github_queries(today,exclude=self.exclude_repos)):
                                 fetched,total,page_no=0,None,0
+                                applied=re.findall(r" -repo:(\S+)",q)  # what this query really leaves out
                                 stat={"name":QUERY_NAMES[n] if n<len(QUERY_NAMES) else "query_%d"%(n+1),
                                       "total_count":None,"fetched":0,"pages":0,"truncated":False,"failed":False,
-                                      "excluded_repos":q.count(" -repo:")}
+                                      "excluded_repos":len(applied),"excluded":applied}
                                 query_stats.append(stat)
                                 while page_no<SEARCH_MAX_PAGES:
                                     page_no+=1
@@ -279,7 +280,7 @@ class CryptoBountyHunter:
                                         if status==422 and page_no==1 and q!=plain[n]:
                                             # The exclusions made the query invalid: run it as written instead.
                                             partial.append("github: query %d rejected its exclusions (422); ran without them"%(n+1))
-                                            q,page_no,stat["excluded_repos"]=plain[n],0,0
+                                            q,page_no,stat["excluded_repos"],stat["excluded"]=plain[n],0,0,[]
                                             continue
                                         query_errors.append("%s%s"%(type(e).__name__,status))
                                         partial.append("github: query %d page %d failed (%s%s)"%(n+1,page_no,type(e).__name__,status))
@@ -317,8 +318,12 @@ class CryptoBountyHunter:
             con.close()
         self.active_bounties={r["id"]:r for r in found}
         if len(failures)==2: raise RuntimeError("Both live sources failed: "+"; ".join(failures))
+        # Only exclusions a query actually ran with: GitHub fits at most MAX_EXCLUDED_PER_QUERY per
+        # query, and a query that rejected its exclusions (422) ran without them.
+        applied={r for s in query_stats for r in s.get("excluded") or []}
         return {"scanned_at":now(),"discovered":len(found),"source_errors":failures+partial,
-            "query_stats":query_stats,"excluded_repos":list(self.exclude_repos),
+            "query_stats":query_stats,"excluded_repos":[r for r in self.exclude_repos if r in applied],
+            "exclusions_configured":list(self.exclude_repos),
             "top":sorted(found,key=lambda r:r["reward_max_usd"] or 0,reverse=True)}
 
     async def evaluate_bounty_profitability(self,bounty):

@@ -47,7 +47,7 @@ class BountyTests(unittest.TestCase):
 
 class ScanLoopTests(unittest.TestCase):
     """The GitHub search loop against a local stand-in server: no external network."""
-    def test_query_stats_exclusion_fallback_and_rate_limit_reset(self):
+    def scan(self,exclude_repos):
         import os
         import socket
         from unittest import mock
@@ -87,13 +87,17 @@ class ScanLoopTests(unittest.TestCase):
                 with mock.patch.object(b,"GITHUB","http://127.0.0.1:%d/search"%port), \
                      mock.patch.object(b,"IMMUNEFI","http://127.0.0.1:%d/immunefi"%port), \
                      mock.patch.object(b,"SEARCH_SPACING_SECONDS",0):
-                    hunter=b.CryptoBountyHunter(db_path=db,exclude_repos=["noise/one","noise/two"])
+                    hunter=b.CryptoBountyHunter(db_path=db,exclude_repos=exclude_repos)
                     return await hunter.scan_bounty_platforms()
             finally:
                 await runner.cleanup()
         env={k:v for k,v in os.environ.items() if k not in ("GITHUB_TOKEN","GH_TOKEN")}
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ,env,clear=True):
             result=asyncio.run(scenario(str(Path(folder)/"b.db")))
+        return result,calls
+
+    def test_query_stats_exclusion_fallback_and_rate_limit_reset(self):
+        result,calls=self.scan(["noise/one","noise/two"])
         stats={s["name"]:s for s in result["query_stats"]}
         self.assertEqual(list(stats),["algora_comments","bounty_label","bounty_title","bounty_crypto"])
         self.assertEqual((stats["algora_comments"]["excluded_repos"],stats["algora_comments"]["fetched"]),(0,1))
@@ -107,4 +111,15 @@ class ScanLoopTests(unittest.TestCase):
         self.assertEqual([" -repo:" in q for q in algora],[True,False])
         self.assertEqual(sum("label:bounty" in q for q,_ in calls),2,"retried once after the reset")
         self.assertEqual(result["excluded_repos"],["noise/one","noise/two"])
+        self.assertEqual((stats["algora_comments"]["excluded"],stats["bounty_label"]["excluded"]),
+                         ([],["noise/one","noise/two"]))
         self.assertEqual(result["discovered"],302)
+
+    def test_only_exclusions_a_query_ran_with_are_reported_as_applied(self):
+        configured=["noise/r%d"%i for i in range(b.MAX_EXCLUDED_PER_QUERY+1)]
+        result,_=self.scan(configured)
+        self.assertEqual(result["exclusions_configured"],configured)
+        self.assertEqual(result["excluded_repos"],configured[:b.MAX_EXCLUDED_PER_QUERY])
+        stats={s["name"]:s for s in result["query_stats"]}
+        self.assertEqual(stats["algora_comments"]["excluded"],[])  # rejected (422): ran without them
+        self.assertEqual(stats["bounty_title"]["excluded"],configured[:b.MAX_EXCLUDED_PER_QUERY])

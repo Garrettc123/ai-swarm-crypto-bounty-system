@@ -15,17 +15,17 @@ The table maps every part of the RHNS architecture document to the code that imp
 
 | RHNS component | Where | What it does here |
 |---|---|---|
-| Perception (multimodal) | `perceive_*` in `crypto/opportunity_engine.py` | Six modalities per listing: **text**, **labels**, **activity** (comments, claim comments such as `/attempt` or `/opire try`, maintainer replies, award notices from bounty bots), **linked PRs** (issue timeline), **repo health** (archived, stars, last push) and **payment rail** (Algora, Opire, Drips Wave, Expensify/Upwork, Polar, Gitcoin, IssueHunt, maintainer-posted). |
+| Perception (multimodal) | `perceive_*` in `crypto/opportunity_engine.py` | Six modalities per listing: **text**, **labels**, **activity** (comments, claim comments such as `/attempt` or `/opire try`, maintainer replies, award notices), **linked PRs** (issue timeline), **repo health** (archived, stars, last push) and **payment rail** (Algora, Opire, Drips Wave, Expensify/Upwork, Polar, Gitcoin, IssueHunt, maintainer-posted). |
 | Working memory | `WorkingMemory` | Holds what the current run is reasoning about: graph facts paged in for each owner and repository under evaluation, repository reads shared by sibling listings, and agent traps found during this run. Lives for one run only. |
-| Declarative memory (GraphRAG-style) | `crypto/rhns/graph.py` | A knowledge graph of owners, repositories, listings and payout rails (`owns`, `lists`, `pays_via`, `references`), with facts that expire: agent traps (90 days), noise (30), cash offers (60), awards seen in comments (365), and your feedback (paid 730 days, the rest 365). Rules and search read it, so one run's evidence informs the next. |
+| Declarative memory (GraphRAG-style) | `crypto/rhns/graph.py` | A knowledge graph of owners, repositories, listings and payout rails (`owns`, `lists`, `pays_via`, `references`), with facts that expire: agent traps (90 days), noise (30), cash offers (60), awards a bounty platform's bot announced (365), and your feedback (paid 730 days, the rest 365). Rules and search read it, so one run's evidence informs the next. |
 | Episodic memory | `listing_memory`, `crypto/rhns/episodes.py` | Every listing's last decision, claims, rules, score and p_offer, and a log of each run (listings, noise ratio, actionable count, API use). |
 | Procedural memory | `crypto/rhns/procedural.py` | How often each rule fires, how often your feedback confirms or contradicts it, and what each evidence step costs and how often it ends a listing. |
-| Symbolic rules | `symbolic_vetoes` | Hard vetoes, listed below. Graph rules add: an owner with 2 or more agent-trap listings and no payment history is vetoed everywhere, including in the same scan; an owner you marked as a scam is vetoed; a listing you marked `not_real` or `scam` is vetoed; a bounty a bot already awarded is vetoed. An owner with awards or payments on record gets full rail trust. |
+| Symbolic rules | `symbolic_vetoes` | Hard vetoes, listed below. Graph rules add: an owner whose maintainers or contributors posted 2 or more agent-trap listings is vetoed everywhere, including in the same scan, unless you recorded a payment from that owner; an owner you marked as a scam is vetoed; a listing you marked `not_real` or `scam` is vetoed; a bounty already awarded is vetoed. An owner with awards or payments on record gets full rail trust. |
 | Sub-symbolic scoring | `_score` | A bounded weighted score: reward (25%), freshness (20%), low competition (25%), repo health (15%), rail trust (10%), scope clarity (5%). The weights are explicit constants. |
 | Learned layer (neural component) | `crypto/rhns/learner.py` | An online logistic model over hashed words of the title, body and labels. It estimates **p_offer**, the probability that a listing is a genuine paid offer, and trains on the rules' verdicts and, weighted 5 times higher, on your feedback. It may only add doubt, never remove a veto: see below. |
 | Recursive evidence search (LATS-style) | `crypto/rhns/search.py`, `Evaluation` | Best-first search over listings. Each expansion reads one more piece of evidence (issue state, comments, timeline, repository) and re-decides the listing. Priority is the current decision's value × reward utility × graph priors (proven payer ×1.3, noisy repository ×0.7, mature learned layer ×(0.5 + p_offer)) × the share of evidence still unread, plus a bonus to finish listings already started. What a step learns is backed up: a repository read or an agent trap ends sibling listings without their own API calls. A rule veto stops a listing at once, so the budget goes to listings that survived the cheaper steps. A listing only starts if the budget covers its first steps, and search stops after `--enrich-seconds` (default 240). |
 | Hierarchical memory (MemGPT-style) | `Memory` | Three tiers: working memory (this run), recall memory (listing memory and the episode log in SQLite) and archival memory (graph facts). Facts are paged into working memory when a listing needs them. Bounded by forgetting rules, listed below. |
-| System 2 deliberation | `crypto/rhns/deliberation.py` | Every listing that asks for a person gets slow, explicit checks: cash on offer, open and unassigned, competition, will the payer pay, safe to work on, clear scope. Each has a verdict and its evidence. The pass also states the main doubt and what unobserved evidence would change the decision. It makes no API calls and never changes a decision. |
+| System 2 deliberation | `crypto/rhns/deliberation.py` | Every listing that asks for a person gets slow, explicit checks: cash on offer, open and unassigned, competition, will the payer pay, safe to work on, clear scope. Each has a verdict and its evidence. "Open and unassigned" is only confirmed after this run read the issue itself; competition is only "low" when every comment and timeline page was read (a partial read gives lower bounds); the payer is "proven" only by a payment you recorded, and "likely" with a bounty platform's award on record. The pass also states the main doubt and what unobserved evidence would change the decision. It makes no API calls and never changes a decision. |
 | Motor functions | `crypto/rhns/motor.py` | Numbered next actions per decision, and a work packet (Markdown file) for each PURSUE_NOW and NEEDS_HUMAN listing, at most 10 per run, with links, checks, actions and guardrails. The engine's only effectors are read-only API calls and local files. |
 | Metacognition | `_reflect`, `Episodes.drift`, `Memory.calibration` | Confidence reflects how many modalities were observed; a strong score with low coverage becomes **NEEDS_HUMAN**. The self-audit reports noise, API use, skip reasons, search and memory statistics. It flags drift against the median of the last 3+ runs, rules your feedback contradicts, and vetoes the learned layer disagrees with. It also measures calibration: how many listings sent to you turned out real, and the Brier score of p_offer. |
 
@@ -39,8 +39,14 @@ reward only when it appears in reward context on one line (`Bounty: $300`, `💎
 (`Prix : 9.70 EUR`, `paid over $967,000 in rewards`, `$1 Million`), amounts above $50,000 (program totals), amounts
 quoted as code (`` `We offer rewards up to $50,000` `` copied from a README), and words that only look like units
 (`the job sat in review`). Comments count only when written by a maintainer (owner, member,
-collaborator) or a bounty bot such as Algora's, so a passer-by's "I'd add $500" is not an offer. Crypto amounts
-(`0.01 BTC`, sats) count as cash evidence without a fixed USD value.
+collaborator) or a known bounty bot (Algora's `algora-pbc[bot]`, Opire's `opirebot[bot]`, matched by login and account
+type), so a passer-by's "I'd add $500", or a user named like a bot, is not an offer. Each comment is read on its own:
+an amount in one comment never pairs with reward words in the next. Crypto amounts (`0.01 BTC`, sats) count as cash
+evidence without a fixed USD value.
+
+For a GitHub issue, the reward the scanner estimated from the text is not evidence: it is a plain pattern match,
+without the checks above. Only the engine's own reading of the text counts. A reward a source publishes as data (a
+platform API's amount field) does count.
 
 The evidence gate then caps the decision: a listing with only a bounty label (no amount and no payout platform) stays
 on **WATCH**, and one with a payout platform but no stated amount reaches **NEEDS_HUMAN** at most, with the action
@@ -62,8 +68,16 @@ or maintainer/bot comment behind them.
 Two hard vetoes apply whatever the reward, rail or score: **agent traps**, listings that ask the solver to disclose
 its own instructions, system prompt, session context or machine paths, or are labelled "agents only" (the second live
 run on 2026-12-15 found 20 such "$3k–$9k" listings dressed as Algora bounties); and **funding requests** ("Would you
-fund a $50 bounty…", "Bounty scope request"). An owner who publishes two or more agent traps is vetoed on every
-listing, so a clean-looking listing from the same account is not worked on either.
+fund a $50 bounty…", "Bounty scope request"). An owner whose maintainers or contributors published two or more agent
+traps is vetoed on every listing, so a clean-looking listing from the same account is not worked on either. Traps
+posted by outsiders (anyone can open an issue) are vetoed one by one but never count against the owner. There is one
+exception to the owner-wide veto: an owner you recorded a `paid` outcome for. Their listings are still judged one by
+one, and a listing that itself contains a trap is still vetoed.
+
+A bounty that was already awarded is vetoed. The notice must be affirmative (`@user has been awarded`, `bounty paid
+to @user`; not "has not been awarded yet") and written by a maintainer or a known bounty bot. Only a bot's notice
+counts as the owner's payment history, because the platform settled it; a maintainer's word ends the listing but is
+not proof of payment.
 
 ## Decisions
 
@@ -123,14 +137,22 @@ per line, and lines starting with `#` are ignored. Commit the file so CI reads i
 
 | Outcome | Meaning | Effect |
 |---|---|---|
-| `paid` | You were paid | The owner becomes a proven payer (full rail trust, higher search priority); a positive example; counts against the rules that vetoed it |
+| `paid` | You were paid | The owner becomes a proven payer (full rail trust, higher search priority, exempt from the owner-wide trap veto); a positive example; counts against the rules that vetoed it |
 | `real` | A genuine paid offer, whether or not you took it | A positive example; counts against the rules that vetoed it |
 | `not_real` | No cash was really on offer | The listing is vetoed; a negative example; confirms the rules that vetoed it |
 | `scam` | Fees, wallet requests or a trap | Every listing of that owner is vetoed; a negative example |
 
-Each line is learned from once. Invalid lines are skipped and listed in the self-audit. When feedback contradicts a
-rule at least twice and more often than it confirms it, the self-audit asks you to review that rule. Calibration in
-the self-audit compares what the engine decided with what you reported.
+A line is identified by its listing and outcome; the listing id is case-insensitive and can be the issue URL or
+`github:owner/repo/issues/123`. A repeated line is learned from once. A repeated line with a different `--usd` corrects
+the amount and teaches nothing twice. Feedback for a listing the engine has not seen yet is kept as a pending label
+and learned when the listing first appears, with that listing's text. Invalid lines are skipped and listed in the
+self-audit.
+
+Feedback only judges rules that decide whether an offer is real (content rules, low-trust repositories, implausible
+rewards), and only when the engine skipped the listing. Rules that say an offer is taken (closed, assigned, crowded,
+open PR, awarded) are not contradicted by a `real` outcome. When feedback contradicts a rule at least twice and more
+often than it confirms it, the self-audit asks you to review that rule. Calibration in the self-audit compares what
+the engine decided with your latest outcome for each listing.
 
 ## Work packets
 
@@ -158,13 +180,16 @@ spaced 7 seconds apart to stay under the search API's secondary rate limit. A ra
 seconds. Each query logs its match and item counts, results are de-duplicated, and the search signals (labels,
 comment count, assignees, author association, created date and a body excerpt) are kept for the engine.
 
-The scan output carries `query_stats` per query (total matches, fetched, pages, truncated, failed, repositories left
-out), and the engine's self-audit shows each query's yield (listings returned and kept), so a query that returns
-nothing or only noise is visible in `OPPORTUNITIES.md`.
+The scan output carries `query_stats` per query (total matches, fetched, pages, truncated, failed, and the
+repositories it left out). Its `excluded_repos` lists only exclusions a query actually ran with; all configured ones
+are in `exclusions_configured`. The engine's self-audit shows each query's yield (listings returned today and kept;
+listings re-checked from memory are counted separately), so a query that returns nothing or only noise is visible in
+`OPPORTUNITIES.md`.
 
 **Discovery feedback.** A repository whose every listing in a run was vetoed as population noise (bulk posting,
 aggregator, mirror, trap), with at least 8 listings, is recorded in the engine's memory for 14 days; a repository
-with a single agent-trap listing is recorded at once. The next scans
+with a single agent-trap listing by a maintainer or contributor is recorded at once (an outsider's trap does not
+exclude the repository). The next scans
 read it with `--exclude-from` and add up to 5 `-repo:` exclusions to each search (within GitHub's 256-character query
 limit), so a result window that used to be truncated reaches other repositories. If GitHub rejects a query with its
 exclusions (HTTP 422), the scan runs the query without them and says so in `source_errors`. In the live scan of

@@ -37,7 +37,9 @@ def repo_node(repo: str) -> str:
 
 
 def listing_node(listing_id: str) -> str:
-    return "listing:" + listing_id
+    # GitHub owner and repository names ignore case, so feedback typed as acme/lib reaches the
+    # listing the scanner saw as Acme/Lib, even before the scanner has seen it.
+    return "listing:" + listing_id.lower()
 
 
 def rail_node(rail: str) -> str:
@@ -51,6 +53,17 @@ class KnowledgeGraph:
         self.con = con
         for stmt in SCHEMA:
             con.execute(stmt)
+        self._lowercase_listing_nodes()
+
+    def _lowercase_listing_nodes(self):
+        """Listing nodes used to keep the listing id's case. Rename them once; where both spellings
+        exist, the lowercase row is kept."""
+        like = "listing:%"
+        for table, cols in (("kg_nodes", ("id",)), ("kg_edges", ("src", "dst")), ("kg_facts", ("entity",))):
+            for col in cols:
+                self.con.execute("UPDATE OR IGNORE %s SET %s=lower(%s) WHERE %s LIKE ? AND %s<>lower(%s)"
+                                 % (table, col, col, col, col, col), (like,))
+                self.con.execute("DELETE FROM %s WHERE %s LIKE ? AND %s<>lower(%s)" % (table, col, col, col), (like,))
 
     # ---- writing -----------------------------------------------------------------
     def node(self, id_: str, kind: str, at: datetime):

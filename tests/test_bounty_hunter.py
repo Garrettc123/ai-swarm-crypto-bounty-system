@@ -22,6 +22,32 @@ class BountyTests(unittest.TestCase):
         rows=b.github_rows({"items":[{"html_url":"https://github.com/Acme/Issues/issues/42","title":"Bounty"}]})
         self.assertEqual(rows[0]["id"],"github:acme/issues/issues/42")
 
+    def test_directory_hints_are_allowlisted_deduplicated_and_metadata_only(self):
+        data={"programs":[
+            {"name":"Example","url":"https://hackerone.com/example","bounty":True,"domains":["not-exported.example"]},
+            {"name":"Duplicate","url":"https://hackerone.com/example/","bounty":True},
+            {"name":"No bounty","url":"https://bugcrowd.com/no-bounty","bounty":False},
+            {"name":"Spoof","url":"https://hackerone.com.evil.example/fake","bounty":True},
+            {"name":"Userinfo","url":"https://hackerone.com@evil.example/fake","bounty":True},
+            {"name":"Traversal","url":"https://hackenproof.com/a/../b","bounty":True},
+            {"name":"Other","url":"https://hackenproof.com/example/program","bounty":True}]}
+        result=b.program_directory(data)
+        self.assertEqual(result["listed_hints"],2)
+        self.assertEqual(result["platform_counts"]["hackerone"],1)
+        self.assertEqual(result["platform_counts"]["hackenproof"],1)
+        self.assertTrue(all(r["advertised_max_usd"] is None for r in result["review_rows"]))
+        self.assertTrue(all("domains" not in r for r in result["review_rows"]))
+        with self.assertRaises(ValueError):
+            b.program_directory({"unexpected":[]})
+
+    def test_directory_caps_each_platform_and_keeps_counts(self):
+        data={"programs":[{"name":"Example","url":"https://hackerone.com/program-%d"%i,"bounty":True}
+                          for i in range(b.DIRECTORY_LIMIT_PER_PLATFORM+2)]}
+        result=b.program_directory(data)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["listed_hints"],b.DIRECTORY_LIMIT_PER_PLATFORM+2)
+        self.assertEqual(len(result["review_rows"]),b.DIRECTORY_LIMIT_PER_PLATFORM)
+
     def test_github_unknown_reward(self):
         rows=b.github_rows({"items":[
             {"html_url":"https://github.com/a/b/issues/1","title":"Crypto bounty","body":"Open issue"},
@@ -77,10 +103,13 @@ class ScanLoopTests(unittest.TestCase):
             return web.json_response({"total_count":0,"incomplete_results":False,"items":[]})
         async def immunefi(request):
             return web.json_response([])
+        async def directory(request):
+            return web.json_response({"programs":[{"name":"Test program","url":"https://hackerone.com/example","bounty":True}]})
         async def scenario(db):
             app=web.Application()
             app.router.add_get("/search",search)
             app.router.add_get("/immunefi",immunefi)
+        app.router.add_get("/directory",directory)
             runner=web.AppRunner(app)
             await runner.setup()
             sock=socket.socket()
@@ -90,6 +119,7 @@ class ScanLoopTests(unittest.TestCase):
             try:
                 with mock.patch.object(b,"GITHUB","http://127.0.0.1:%d/search"%port), \
                      mock.patch.object(b,"IMMUNEFI","http://127.0.0.1:%d/immunefi"%port), \
+                     mock.patch.object(b,"PROGRAM_DIRECTORY","http://127.0.0.1:%d/directory"%port), \
                      mock.patch.object(b,"SEARCH_SPACING_SECONDS",0):
                     hunter=b.CryptoBountyHunter(db_path=db,exclude_repos=exclude_repos)
                     return await hunter.scan_bounty_platforms()
@@ -118,6 +148,8 @@ class ScanLoopTests(unittest.TestCase):
         self.assertEqual((stats["algora_comments"]["excluded"],stats["bounty_label"]["excluded"]),
                          ([],["noise/one","noise/two"]))
         self.assertEqual(result["discovered"],302)
+        self.assertEqual(result["additional_security_catalog"]["platform_counts"]["hackerone"],1)
+        self.assertEqual(len(result["top"]),302)
 
     def test_only_exclusions_a_query_ran_with_are_reported_as_applied(self):
         configured=["noise/r%d"%i for i in range(b.MAX_EXCLUDED_PER_QUERY+1)]

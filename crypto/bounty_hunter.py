@@ -10,11 +10,17 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 import aiohttp
 
 IMMUNEFI="https://immunefi.com/public-api/bounties.json"
 GITHUB="https://api.github.com/search/issues"
+PROGRAM_DIRECTORY="https://raw.githubusercontent.com/projectdiscovery/public-bugbounty-programs/main/dist/data.json"
+DIRECTORY_HOSTS={"hackerone.com":"hackerone","bugcrowd.com":"bugcrowd",
+    "app.bugcrowd.com":"bugcrowd","app.intigriti.com":"intigriti",
+    "intigriti.com":"intigriti","yeswehack.com":"yeswehack","hackenproof.com":"hackenproof",
+    "cantina.xyz":"cantina","audits.sherlock.xyz":"sherlock","codehawks.cyfrin.io":"codehawks"}
+DIRECTORY_LIMIT_PER_PLATFORM=25
 SEARCH_SPACING_SECONDS=7
 SEARCH_MAX_PAGES=3          # 300 results per query; beyond that the scan reports truncation
 MAX_RETRY_AFTER_SECONDS=120 # honour Retry-After in full up to this; longer waits give up on the query
@@ -64,6 +70,54 @@ def immunefi_rows(data):
             "eligibility":"invite_only" if p.get("inviteOnly") else "check_program_rules",
             "kyc_required":bool(p.get("kyc"))})
     return rows
+
+def program_directory(data):
+    """Community directory hints, not current official eligibility or payout evidence.
+    Retain only platform program links, never target domains or scope assets.
+    """
+    programs=data.get("programs") if isinstance(data,dict) else None
+    if not isinstance(programs,list):
+        raise ValueError("Unexpected public program directory schema")
+    counts={name:0 for name in sorted(set(DIRECTORY_HOSTS.values()))}
+    by_url={}
+    for item in programs:
+        if not isinstance(item,dict) or item.get("bounty") is not True:
+            continue
+        url=item.get("url")
+        name=item.get("name")
+        if not isinstance(url,str) or not isinstance(name,str) or not name.strip() or len(url)>500:
+            continue
+        try:
+            parts=urlsplit(url)
+        except ValueError:
+            continue
+        host=parts.netloc.lower()
+        platform=DIRECTORY_HOSTS.get(host)
+        if (parts.scheme!="https" or not platform or parts.query or parts.fragment
+                or not re.fullmatch(r"/[A-Za-z0-9_./-]+",parts.path)
+                or any(segment in (".","..") for segment in parts.path.split("/"))):
+            continue
+        canonical="https://"+host+parts.path.rstrip("/")
+        if canonical in by_url:
+            continue
+        title=" ".join(name.split())[:150]
+        by_url[canonical]={"platform":platform,"title":title,"url":canonical,
+            "advertised_max_usd":None,"eligibility":"unverified_manual_scope_review",
+            "award_status":"unverified","source":"community_directory"}
+        counts[platform]+=1
+    selected=[]
+    retained={}
+    for row in sorted(by_url.values(),key=lambda r:(r["platform"],r["url"])):
+        platform=row["platform"]
+        if retained.get(platform,0)>=DIRECTORY_LIMIT_PER_PLATFORM:
+            continue
+        selected.append(row)
+        retained[platform]=retained.get(platform,0)+1
+    return {"status":"retrieved","source":PROGRAM_DIRECTORY,"observed_at":now(),
+        "platform_counts":counts,"listed_hints":sum(counts.values()),"review_rows":selected,
+        "truncated":len(selected)<sum(counts.values()),
+        "qualification":"Directory hints only; official program status, scope and payment remain unverified."}
+
 
 def github_rows(data):
     if not isinstance(data,dict) or not isinstance(data.get("items"),list):
@@ -213,6 +267,7 @@ class CryptoBountyHunter:
         failures=[]
         partial=[]  # a source answered, but not completely: reported, never silently dropped
         query_stats=[]  # per GitHub query: how much it found and how much of that was fetched
+        catalog={"status":"unavailable","source":PROGRAM_DIRECTORY,"platform_counts":{},"review_rows":[]}
         timeout=aiohttp.ClientTimeout(total=45)
         headers={"User-Agent":"Garcar-Bounty-Discovery/1.0"}
         try:
@@ -314,6 +369,13 @@ class CryptoBountyHunter:
                         LOG.error(msg)
                         con.execute("INSERT INTO scan_runs VALUES (?,?,?,?,?)",(now(),source,"failed",0,msg[:1000]))
                         con.commit()
+                # Optional metadata feed: no GitHub token, no scope assets, no effect on core export.
+                try:
+                    catalog=program_directory(await fetch(PROGRAM_DIRECTORY,{}))
+                    LOG.info("community program directory: %d unverified program hints",catalog["listed_hints"])
+                except (aiohttp.ClientError,ValueError,TimeoutError) as e:
+                    catalog["error"]=type(e).__name__
+                    LOG.warning("community program directory unavailable (%s)",type(e).__name__)
         finally:
             con.close()
         self.active_bounties={r["id"]:r for r in found}
@@ -327,6 +389,7 @@ class CryptoBountyHunter:
         return {"scanned_at":now(),"discovered":len(found),"source_errors":failures+partial,
             "query_stats":query_stats,"excluded_repos":[r for r in self.exclude_repos if r in applied],
             "exclusions_configured":list(self.exclude_repos),
+            "additional_security_catalog":catalog,
             "top":sorted(found,key=lambda r:r["reward_max_usd"] or 0,reverse=True)}
 
     async def evaluate_bounty_profitability(self,bounty):

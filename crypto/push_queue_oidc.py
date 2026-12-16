@@ -53,7 +53,8 @@ def push(path):
         raise ValueError("Refusing incomplete scanner export")
     # The queue needs listing metadata only; issue-body excerpts and activity signals
     # gathered for local triage stay out of staging.
-    doc = {**doc, "top": [{k: v for k, v in row.items() if k != "signals"} if isinstance(row, dict) else row
+    doc = {**{k: v for k, v in doc.items() if k != "additional_security_catalog"},
+           "top": [{k: v for k, v in row.items() if k != "signals"} if isinstance(row, dict) else row
                           for row in doc["top"]]}
     data = json.dumps(doc, ensure_ascii=False).encode("utf-8")
     opener = build_opener(NoRedirect)

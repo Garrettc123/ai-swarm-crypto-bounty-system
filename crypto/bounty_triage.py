@@ -71,6 +71,7 @@ def triage(data):
         'source_scan_at': data.get('scanned_at'),
         'source_coverage': 'partial' if source_errors else 'both_sources_reported',
         'source_errors': source_errors,
+        'additional_security_catalog': data.get('additional_security_catalog') or {'status':'not_reported'},
         'discovered': discovered, 'exported': len(parsed),
         'source_counts': {'immunefi': len(immunefi), 'github': len(github)},
         'known_advertised_maximums': sum(r['advertised_max_usd'] is not None for r in parsed),
@@ -111,6 +112,15 @@ def markdown_report(result, digest):
             title = table_safe(r['title']).replace('[', '\\[').replace(']', '\\]')
             lines.append('| [%s](%s) | %s | Manual scope check |' % (title, r['url'], val))
         lines.append('')
+    catalog=result.get('additional_security_catalog') or {}
+    lines += ['## Additional public program directory (manual review only)', '',
+              'Catalog status: ' + table_safe(catalog.get('status')), '']
+    counts=catalog.get('platform_counts')
+    if isinstance(counts,dict):
+        for platform,count in sorted(counts.items()):
+            if type(count) is int and count>=0:
+                lines.append('- %s: %d directory hints (not verified active programs)' % (table_safe(platform),count))
+    lines += ['', 'Directory hints do not enter the coding or staging queue. Verify official program rules independently.', '']
     if result['source_errors']:
         lines += ['## Source errors', ''] + [table_safe(s) for s in result['source_errors']]
     return '\n'.join(lines) + '\n'

@@ -202,6 +202,17 @@ limit), so a result window that used to be truncated reaches other repositories.
 exclusions (HTTP 422), the scan runs the query without them and says so in `source_errors`. In the live scan of
 2026-12-15, seven such repositories filled 262 of the 478 GitHub results.
 
+**Additional security-program discovery.** Immunefi remains the direct live program feed. The scanner also
+retrieves ProjectDiscovery's community-maintained public program directory, with an allowlist for HackerOne,
+Bugcrowd, Intigriti, YesWeHack, HackenProof, Cantina, Sherlock and CodeHawks program hosts. Coverage depends on
+what the directory actually contains; zero entries never imply a platform has no bounties. The scanner records
+counts, retrieval status and up to 25 distinct manual-review links per platform in
+`additional_security_catalog`. This is an independent, optional catalog of unverified hints, not evidence
+of active offers, eligibility, settlement or permission to test. No scope domains or target assets are
+exported. Catalog failure is reported separately and does not interrupt direct Immunefi/GitHub scanning.
+Catalog rows stay out of the coding engine, AutoHunt's bounded listing count, the SQLite opportunity index
+and staging ingestion. The triage JSON and Markdown expose its status and coverage.
+
 ## Running it
 
 ```bash

@@ -483,8 +483,10 @@ class SpamRuleTests(unittest.TestCase):
 class SharpenedDiscoveryTests(unittest.TestCase):
     def test_queries_are_date_bounded_and_unassigned(self):
         qs = b.github_queries(datetime(2026, 12, 15).date())
-        self.assertEqual(len(qs), 4)
-        self.assertTrue(all("created:>=" in q for q in qs[1:]))
+        self.assertEqual(len(qs), 5)
+        self.assertTrue(all("created:>=" in q for q in qs[1:4]))
+        self.assertIn("opire bounty in:comments", qs[4])
+        self.assertTrue(qs[4].endswith("updated:>=2026-11-15"))
         # Algora's bot comment reads "## 💎 $250 bounty ... Steps to solve ... /attempt": search matches
         # those visible words; "algora.io" only appears in link targets and returned nothing. Bounties are
         # attached to issues of any age, so the Algora query bounds activity, not creation.

@@ -734,7 +734,7 @@ def perceive_text(row: dict, extra_text: str = "") -> Perception:
         "news_feed": bool(FEED_MARKER.search(body)),
         "bounty_as_code": bool(BOUNTY_AS_CODE.search(title)),
         "title_states_amount": any(o["source"] == "title" for o in offers),
-        "awaits_comment_evidence": any(str(q).startswith("algora") for q in (sig.get("discovered_by") or [])),
+        "awaits_comment_evidence": any(str(q).startswith("algora") or q=="opire_comments" for q in (sig.get("discovered_by") or [])),
         "solicitation": bool(SOLICITATION.search(body)),
         "has_acceptance_criteria": bool(re.search(r"(acceptance criteria|definition of done|expected behavio|- \[ \])", body, re.I)),
         "body_chars": len(body),

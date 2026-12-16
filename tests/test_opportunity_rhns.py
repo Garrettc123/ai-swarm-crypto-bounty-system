@@ -253,6 +253,22 @@ class KnowledgeGraphTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_opire_discovery_hint_does_not_establish_cash_evidence(self):
+        r = row(1, "Fix the export", "Acceptance criteria: - [ ] exports", labels=(), assoc="NONE")
+        r["signals"]["discovered_by"] = ["opire_comments"]
+        self.assertTrue(e.perceive_text(r).signals["awaits_comment_evidence"])
+        self.assertFalse(e.perceive_text(r).signals["cash_stated"])
+        bot = {"body": "Bounty: $300 via Opire", "author_association": "NONE",
+               "user": {"login": "opirebot[bot]", "type": "Bot"}}
+        trusted = run([r], FakeReader(routes("acme", "lib", 1, comments=[bot])))["decisions"][0]
+        self.assertEqual(trusted["reward_usd"], 300)
+        self.assertEqual(trusted["rail"], "opire")
+        self.assertTrue(trusted["modalities"]["text"]["offer_in_trusted_comment"])
+        stranger = dict(bot, user={"login": "random[bot]", "type": "Bot"})
+        untrusted = run([r], FakeReader(routes("acme", "lib", 1, comments=[stranger])))["decisions"][0]
+        self.assertIsNone(untrusted["reward_usd"])
+        self.assertIn("no_stated_cash_reward", untrusted["rules"])
+
     def test_the_scanners_reward_guess_is_not_evidence_for_a_github_issue(self):
         guessed = row(1, "Fix the export", "Thanks!", reward=5000)  # the scanner's estimate; no amount in the text
         self.assertIsNone(e.structured_reward(guessed))

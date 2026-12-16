@@ -170,6 +170,8 @@ def github_queries(today=None,exclude=()):
         "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
         'is:issue is:open "bounty" in:title no:assignee comments:<6 created:>='+d21,
         "is:issue is:open bounty crypto no:assignee comments:<6 created:>="+d7,
+        # Discovery hint only; the engine must read a recognized bot/maintainer comment.
+        "is:issue is:open opire bounty in:comments no:assignee comments:<8 updated:>="+d30,
     ]
     return [with_exclusions(q,exclude) for q in queries]
 
@@ -215,7 +217,7 @@ def retry_wait(retry_after,attempt,reset_at=None,now_ts=None):
     return 30*(attempt+1)
 
 # Names for github_queries() positions, recorded per listing as discovery evidence.
-QUERY_NAMES=("algora_comments","bounty_label","bounty_title","bounty_crypto")
+QUERY_NAMES=("algora_comments","bounty_label","bounty_title","bounty_crypto","opire_comments")
 
 def merge_github(pages):
     """Merge several search responses, de-duplicating by issue URL. Each row records which
@@ -323,7 +325,8 @@ class CryptoBountyHunter:
                                       "total_count":None,"fetched":0,"pages":0,"truncated":False,"failed":False,
                                       "excluded_repos":len(applied),"excluded":applied}
                                 query_stats.append(stat)
-                                while page_no<SEARCH_MAX_PAGES:
+                                page_limit=1 if stat["name"]=="opire_comments" else SEARCH_MAX_PAGES
+                                while page_no<page_limit:
                                     page_no+=1
                                     if calls: await asyncio.sleep(SEARCH_SPACING_SECONDS)  # search API secondary rate limit
                                     calls+=1

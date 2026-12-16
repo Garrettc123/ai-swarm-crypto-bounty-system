@@ -133,7 +133,8 @@ class ScanLoopTests(unittest.TestCase):
     def test_query_stats_exclusion_fallback_and_rate_limit_reset(self):
         result,calls=self.scan(["noise/one","noise/two"])
         stats={s["name"]:s for s in result["query_stats"]}
-        self.assertEqual(list(stats),["algora_comments","bounty_label","bounty_title","bounty_crypto"])
+        self.assertEqual(list(stats),["algora_comments","bounty_label","bounty_title","bounty_crypto","opire_comments"])
+        self.assertEqual(stats["opire_comments"]["total_count"],0)
         self.assertEqual((stats["algora_comments"]["excluded_repos"],stats["algora_comments"]["fetched"]),(0,1))
         self.assertEqual((stats["bounty_label"]["excluded_repos"],stats["bounty_label"]["fetched"]),(2,1))
         self.assertEqual((stats["bounty_title"]["fetched"],stats["bounty_title"]["total_count"],

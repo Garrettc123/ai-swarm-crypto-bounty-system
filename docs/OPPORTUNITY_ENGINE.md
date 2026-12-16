@@ -186,6 +186,10 @@ spaced 7 seconds apart to stay under the search API's secondary rate limit. A ra
 `Retry-After`, or, once the limit is spent (`X-RateLimit-Remaining: 0`), until `X-RateLimit-Reset`, at most 120
 seconds. Each query logs its match and item counts, results are de-duplicated, and the search signals (labels,
 comment count, assignees, author association, created date and a body excerpt) are kept for the engine.
+A fifth query looks for Opire-related bounty comments on recently updated, unassigned issues (at most one
+page per scan). A discovery match is not evidence of payment: trusted comment evidence still has to be read.
+Opire creators arrange payment directly; see https://docs.opire.dev/rewards/pricing. Drips Wave rewards
+are variable shares of a pool, not guaranteed fixed issue prices.
 
 The scan output carries `query_stats` per query (total matches, fetched, pages, truncated, failed, and the
 repositories it left out). Its `excluded_repos` lists only exclusions a query actually ran with; all configured ones

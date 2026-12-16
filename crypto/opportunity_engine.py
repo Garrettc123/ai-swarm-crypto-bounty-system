@@ -790,9 +790,11 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
         return Perception("activity", False, {"comment_count": count if isinstance(count, int) else None,
                                               "assigned": assigned, "state": sig.get("state")})
     claims, maintainer_replies, last_claim, award, award_usd, award_platform = 0, 0, None, False, None, None
+    opire_context = (perceive_rail(row).signals.get("rail") == "opire"
+                     or any(_bounty_bot(c) == "opire" for c in comments))
     for c in comments:
         body = str((c or {}).get("body") or "")
-        if CLAIM_COMMENT.search(body):
+        if CLAIM_COMMENT.search(body) or (opire_context and re.fullmatch(r"\s*/try\s*", body, re.I)):
             claims += 1
             last_claim = (c or {}).get("created_at") or last_claim
         if (c or {}).get("author_association") in MAINTAINER:
@@ -1072,7 +1074,8 @@ def plan_actions(decision: str, row: dict, p: dict) -> list:
     claim = {
         "algora": ("If rules allow, comment `/attempt #<issue number>` yourself (Algora's syntax), then open a PR "
                    "whose body includes `/claim #<issue number>`"),
-        "opire": "If rules allow, comment `/opire try` yourself; payment releases on merge",
+        "opire": ("If rules allow, use Opire\'s `/try` command yourself; confirm payment terms first. "
+                  "The creator reviews the PR and arranges payment directly; merge does not guarantee payment."),
         "drips_wave": "Apply for the issue in the Drips Wave app and wait for maintainer assignment before coding",
         "expensify_upwork": "Submit a proposal in the issue using Expensify's template; payment is via Upwork",
     }.get(rail, "Ask the maintainer to confirm the bounty is still open and that you may take it")
@@ -1102,6 +1105,9 @@ def decide(row: dict, p: dict, now: datetime, own_owners: set, stage: int, memor
         decision = SKIP
     elif score >= PURSUE_AT:
         unverified = [m for m in GATE_MODALITIES if not p[m].observed]
+        act = p["activity"].signals
+        if not (act.get("issue_refreshed") and act.get("state") == "open" and act.get("assigned") is False):
+            unverified.append("current issue availability")
         decision = PURSUE_NOW if coverage >= 0.8 and not unverified else NEEDS_HUMAN
         reasons.append("score %.2f >= %.2f" % (score, PURSUE_AT))
         if unverified:

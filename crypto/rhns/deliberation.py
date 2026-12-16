@@ -72,7 +72,8 @@ def deliberate(decision: dict, graph: dict, threshold: float) -> dict:
 
     payer = []
     if rail.get("rail"):
-        payer.append("pays through %s" % rail["rail"])
+        payer.append("Opire listing; payment arranged by the creator" if rail["rail"] == "opire"
+                     else "payout platform: %s" % rail["rail"])
     if rail.get("posted_by_maintainer"):
         payer.append("posted by a maintainer")
     if repo.get("observed"):

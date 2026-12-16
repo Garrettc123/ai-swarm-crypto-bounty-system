@@ -269,6 +269,19 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(untrusted["reward_usd"])
         self.assertIn("no_stated_cash_reward", untrusted["rules"])
 
+    def test_opire_try_claims_and_payment_guidance(self):
+        r = good(1)
+        bot = {"body": "Bounty: $300 via Opire", "author_association": "NONE",
+               "user": {"login": "opirebot[bot]", "type": "Bot"}}
+        claims = [{"body": "/try", "author_association": "NONE"} for _ in range(4)]
+        d = run([r], FakeReader(routes("acme", "lib", 1, comments=[bot]+claims)))["decisions"][0]
+        self.assertIn("crowded", d["rules"])
+        self.assertEqual(d["modalities"]["activity"]["claims"], 4)
+        d = run([r], FakeReader(routes("acme", "lib", 1, comments=[bot])))["decisions"][0]
+        self.assertIn("does not guarantee payment", " ".join(d["actions"]))
+        self.assertIn("/try", " ".join(d["actions"]))
+        self.assertEqual(e.perceive_activity(r, claims, NOW).signals["claims"], 0)
+
     def test_the_scanners_reward_guess_is_not_evidence_for_a_github_issue(self):
         guessed = row(1, "Fix the export", "Thanks!", reward=5000)  # the scanner's estimate; no amount in the text
         self.assertIsNone(e.structured_reward(guessed))
@@ -709,12 +722,15 @@ class DeliberationAndMotorTests(unittest.TestCase):
         check = {c["check"]: c for c in d["deliberation"]["checks"]}["Open and unassigned"]
         self.assertEqual(check["verdict"], "unknown")
         self.assertIn("re-reading the issue failed", check["evidence"])
+        self.assertEqual(d["decision"], "NEEDS_HUMAN")
+        self.assertIn("current issue availability", " ".join(d["reasons"]))
 
     def test_incomplete_issue_response_does_not_claim_current_availability(self):
         r = routes("acme", "lib", 1, issue={"comments": 0})
         d = run([good(1)], FakeReader(r))["decisions"][0]
         check = {c["check"]: c for c in d["deliberation"]["checks"]}["Open and unassigned"]
         self.assertEqual(check["verdict"], "unknown")
+        self.assertEqual(d["decision"], "NEEDS_HUMAN")
 
     def test_competition_stays_unknown_until_every_page_is_read(self):
         r = routes("acme", "lib", 1)

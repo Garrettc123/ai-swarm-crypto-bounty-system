@@ -48,6 +48,12 @@ For a GitHub issue, the reward the scanner estimated from the text is not eviden
 without the checks above. Only the engine's own reading of the text counts. A reward a source publishes as data (a
 platform API's amount field) does count.
 
+A payout platform named only in the title is not evidence either. A relay board copies the original's title, `💎 Bounty`
+included; a real platform shows in the issue's labels, its body or its bot's comment. Without this, the live run of
+2026-12-16 marked a relay board's copy (`[BOUNTY $50] madin-ll/bounty-pipeline-e2e-verify#1 — 💎 Bounty $50: …`,
+posted with a 10% broker's commission) PURSUE_NOW, because the platform it seemed to name exempted it from the
+aggregator and bulk-listing rules.
+
 The evidence gate then caps the decision: a listing with only a bounty label (no amount and no payout platform) stays
 on **WATCH**, and one with a payout platform but no stated amount reaches **NEEDS_HUMAN** at most, with the action
 "Confirm the cash amount and who pays it before starting".
@@ -61,7 +67,8 @@ bounty aggregators, repos posting 6+ listings in one scan, owners spreading 6+ l
 amount stated, titles mirrored across repos, token-denominated rewards such as `[50 JNZ]`. Listings where "bounty" is
 the topic rather than an offer are vetoed too: claims and submissions (`Claiming…`, `I would like to claim…`),
 RSS/news items, bug reports about bounty software (`create_bounty`), relayed notices of another platform's bounty
-(`new AIBTC bounty:`), trackers for security reports already filed privately, bounty platforms' own test listings
+(`new AIBTC bounty:`), copies of another repository's issue (a source link in the body, or a title that leads with
+`owner/repo#N —`), trackers for security reports already filed privately, bounty platforms' own test listings
 (`(preprod)`, `e2e` repos), and amounts quoted by someone outside the project with no bounty label, payout platform
 or maintainer/bot comment behind them.
 

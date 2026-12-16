@@ -192,6 +192,11 @@ AFFILIATED = MAINTAINER | {"CONTRIBUTOR"}
 # A listing that says it copies another repository's issue ("Source URL: <other repo issue>").
 MIRROR_MARKER = re.compile(r"(source\s*url|original\s*(link|issue|url)|原始链接|mirror(ed)?\s*(of|from|notice)|\bmirror\b)", re.I)
 ANY_ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100})/issues/\d+")
+# A relay board's copy: the title leads with another repository's issue, then the original title
+# (live scan 2026-12-16: "[BOUNTY $50] madin-ll/bounty-pipeline-e2e-verify#1 — 💎 Bounty $50: …",
+# posted with a 10% "commission courtier"; its body labels the source link "Lien :").
+RELAY_TITLE = re.compile(r"^(?:\s*\[[^\]\n]{0,40}\])*\s*"                   # leading tags: [BOUNTY $50]
+                         r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})#\d+\s*[—–-]")
 
 # Sub-symbolic layer: explicit, bounded weights (sum of positive weights = 1.0).
 WEIGHTS = {
@@ -699,8 +704,10 @@ def perceive_text(row: dict, extra_text: str = "") -> Perception:
     m = ISSUE_URL.fullmatch(str(row.get("url") or ""))
     own_repo = (m[1] + "/" + m[2]).lower() if m else ""
     external = {(a + "/" + b).lower() for a, b in ANY_ISSUE_URL.findall(body)} - {own_repo}
+    relay = RELAY_TITLE.match(title)
+    relayed = bool(relay) and (relay[1] + "/" + relay[2]).lower() != own_repo
     return Perception("text", True, {
-        "mirror_of_external_issue": bool(MIRROR_MARKER.search(body) and external),
+        "mirror_of_external_issue": bool(MIRROR_MARKER.search(body) and external) or relayed,
         "rails_named": sum(bool(rx.search(text)) for _, rx in RAILS),
         "noise_title": bool(NOISE_TITLE.search(title)),
         # A non-cash word in the title ("Fix NFT metadata parser") only means a non-cash reward
@@ -743,12 +750,17 @@ def perceive_labels(row: dict) -> Perception:
 
 
 def perceive_rail(row: dict, extra_text: str = "") -> Perception:
+    """The payout platform, from the body, labels, trusted comments and URL. A platform named only in
+    the title is not evidence: a relay board copies the original's "💎 Bounty" title, and the real
+    platform shows up in its label or its bot's comment."""
     sig = row.get("signals") or {}
-    text = " ".join([str(row.get("title") or ""), str(sig.get("body_excerpt") or ""),
-                     " ".join(map(str, sig.get("labels") or [])), extra_text, str(row.get("url") or "")])
+    text = " ".join([str(sig.get("body_excerpt") or ""), " ".join(map(str, sig.get("labels") or [])),
+                     extra_text, str(row.get("url") or "")])
     rail = next((name for name, rx in RAILS if rx.search(text)), None)
+    in_title = None if rail else next((name for name, rx in RAILS if rx.search(str(row.get("title") or ""))), None)
     posted_by_maintainer = sig.get("author_association") in MAINTAINER
-    return Perception("rail", True, {"rail": rail, "posted_by_maintainer": posted_by_maintainer})
+    return Perception("rail", True, {"rail": rail, "rail_named_in_title_only": in_title,
+                                     "posted_by_maintainer": posted_by_maintainer})
 
 
 def perceive_activity(row: dict, comments: list | None, now: datetime, complete: bool = True) -> Perception:

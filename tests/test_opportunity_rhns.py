@@ -244,6 +244,33 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("/repos/acme/lib/issues/1/comments?per_page=100&page=1", reader.paths)
         self.assertEqual((d["modalities"]["text"]["offers"], d["reward_usd"]), ([], None))
 
+    def test_a_relay_boards_copy_is_vetoed_and_inherits_no_platform(self):
+        # Live scan 2026-12-16, listing text as posted: a relay board's copy of another repository's issue,
+        # charging a broker's commission. Its copied "💎 Bounty" title read as Algora, which exempted it
+        # from the aggregator and bulk-listing rules, and it was marked PURSUE_NOW.
+        title = ("[BOUNTY $50] madin-ll/bounty-pipeline-e2e-verify#1 — 💎 Bounty $50: parse_duration drops "
+                 "the days (d) unit")
+        body = ("**Prime :** $50\n**Langage :** Python\n**Score :** 2.1\n"
+                "**Lien :** https://github.com/madin-ll/bounty-pipeline-e2e-verify/issues/1\n\n---\n"
+                "Réclamer : commente `/claim` sur cette issue.\nCommission courtier : 10 %.")
+        relay = row(37, title, body, labels=("bounty", "lang:python", "open"), reward=50, assoc="CONTRIBUTOR",
+                    owner="digitopia", repo="board")
+        rail = e.perceive_rail(relay).signals
+        self.assertEqual((rail["rail"], rail["rail_named_in_title_only"]), (None, "algora"))
+        d = run([relay], FakeReader(routes("digitopia", "board", 37)))["decisions"][0]
+        self.assertEqual(d["decision"], "SKIP")
+        self.assertIn("mirror_of_external_issue", d["rules"])
+        # Without the relay format, a platform named only in the title no longer exempts a bounty-named repo.
+        copy = row(38, "💎 Bounty $50: parse_duration drops the days (d) unit", body, reward=50, assoc="CONTRIBUTOR",
+                   owner="digitopia", repo="bounty-board")
+        self.assertIn("bounty_aggregator_repo", run([copy])["decisions"][0]["rules"])
+
+    def test_a_platform_label_names_the_rail_and_an_ordinary_cross_reference_is_not_a_relay(self):
+        self.assertEqual(e.perceive_rail(row(1, "💎 Bounty $50: fix the parser", labels=("💎 Bounty",))).signals["rail"],
+                         "algora")
+        port = row(2, "[$200] Port the fix from foo/bar#12 to v2", "Acceptance criteria: - [ ] ported")
+        self.assertFalse(e.perceive_text(port).signals["mirror_of_external_issue"])
+
 
 class RecursiveSearchTests(unittest.TestCase):
     class Node:

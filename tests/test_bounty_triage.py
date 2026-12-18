@@ -25,6 +25,15 @@ class TestTriage(unittest.TestCase):
         self.assertEqual(r['verified_earnings_usd'],0)
         self.assertEqual(r['kyc_flagged_programs'],1)
 
+    def test_optional_catalog_does_not_change_core_export(self):
+        d=sample()
+        d["additional_security_catalog"]={"status":"retrieved","platform_counts":{"hackerone":9},"review_rows":[]}
+        report=b.triage(d)
+        self.assertEqual(report["exported"],2)
+        self.assertEqual(report["additional_security_catalog"]["platform_counts"]["hackerone"],9)
+        self.assertIn("hackerone: 9 directory hints",b.markdown_report(report,"digest"))
+        self.assertEqual(len(report["all_review_rows"]),2)
+
     def test_rejects_partial_export(self):
         d=sample();d['discovered']=3
         with self.assertRaisesRegex(ValueError,'incomplete'):b.triage(d)

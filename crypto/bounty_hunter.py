@@ -8,15 +8,24 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 import aiohttp
 
 IMMUNEFI="https://immunefi.com/public-api/bounties.json"
 GITHUB="https://api.github.com/search/issues"
+PROGRAM_DIRECTORY="https://raw.githubusercontent.com/projectdiscovery/public-bugbounty-programs/main/dist/data.json"
+DIRECTORY_HOSTS={"hackerone.com":"hackerone","bugcrowd.com":"bugcrowd",
+    "app.bugcrowd.com":"bugcrowd","app.intigriti.com":"intigriti",
+    "intigriti.com":"intigriti","yeswehack.com":"yeswehack","hackenproof.com":"hackenproof",
+    "cantina.xyz":"cantina","audits.sherlock.xyz":"sherlock","codehawks.cyfrin.io":"codehawks"}
+DIRECTORY_LIMIT_PER_PLATFORM=25
 SEARCH_SPACING_SECONDS=7
 SEARCH_MAX_PAGES=3          # 300 results per query; beyond that the scan reports truncation
 MAX_RETRY_AFTER_SECONDS=120 # honour Retry-After in full up to this; longer waits give up on the query
+MAX_QUERY_CHARS=256         # GitHub search rejects longer queries
+MAX_EXCLUDED_PER_QUERY=5    # noise repositories left out of one search (engine feedback)
 LOG=logging.getLogger("bounty_hunter")
 
 def now():
@@ -62,6 +71,54 @@ def immunefi_rows(data):
             "kyc_required":bool(p.get("kyc"))})
     return rows
 
+def program_directory(data):
+    """Community directory hints, not current official eligibility or payout evidence.
+    Retain only platform program links, never target domains or scope assets.
+    """
+    programs=data.get("programs") if isinstance(data,dict) else None
+    if not isinstance(programs,list):
+        raise ValueError("Unexpected public program directory schema")
+    counts={name:0 for name in sorted(set(DIRECTORY_HOSTS.values()))}
+    by_url={}
+    for item in programs:
+        if not isinstance(item,dict) or item.get("bounty") is not True:
+            continue
+        url=item.get("url")
+        name=item.get("name")
+        if not isinstance(url,str) or not isinstance(name,str) or not name.strip() or len(url)>500:
+            continue
+        try:
+            parts=urlsplit(url)
+        except ValueError:
+            continue
+        host=parts.netloc.lower()
+        platform=DIRECTORY_HOSTS.get(host)
+        if (parts.scheme!="https" or not platform or parts.query or parts.fragment
+                or not re.fullmatch(r"/[A-Za-z0-9_./-]+",parts.path)
+                or any(segment in (".","..") for segment in parts.path.split("/"))):
+            continue
+        canonical="https://"+host+parts.path.rstrip("/")
+        if canonical in by_url:
+            continue
+        title=" ".join(name.split())[:150]
+        by_url[canonical]={"platform":platform,"title":title,"url":canonical,
+            "advertised_max_usd":None,"eligibility":"unverified_manual_scope_review",
+            "award_status":"unverified","source":"community_directory"}
+        counts[platform]+=1
+    selected=[]
+    retained={}
+    for row in sorted(by_url.values(),key=lambda r:(r["platform"],r["url"])):
+        platform=row["platform"]
+        if retained.get(platform,0)>=DIRECTORY_LIMIT_PER_PLATFORM:
+            continue
+        selected.append(row)
+        retained[platform]=retained.get(platform,0)+1
+    return {"status":"retrieved","source":PROGRAM_DIRECTORY,"observed_at":now(),
+        "platform_counts":counts,"listed_hints":sum(counts.values()),"review_rows":selected,
+        "truncated":len(selected)<sum(counts.values()),
+        "qualification":"Directory hints only; official program status, scope and payment remain unverified."}
+
+
 def github_rows(data):
     if not isinstance(data,dict) or not isinstance(data.get("items"),list):
         raise ValueError("Unexpected GitHub search schema")
@@ -80,7 +137,7 @@ def github_rows(data):
             m=re.search(r"\b(?:bounty|reward|payout)\s*(?::|=|of|up to)?\s*\$\s*([\d,]+(?:\.\d{1,2})?)([kKmM]?)",
                         body[:1500],re.I)
         assignees=p.get("assignees")
-        rows.append({"id":"github:"+url.split("github.com/",1)[1],
+        rows.append({"id":"github:"+url.split("github.com/",1)[1].lower(),
             "platform":"github","title":str(p.get("title") or "")[:300],"url":url,
             "reward_max_usd":amount(m.group(1)+m.group(2)) if m else None,
             "status":"listed_not_validated","eligibility":"check_issue_rules",
@@ -95,29 +152,72 @@ def github_rows(data):
                 "body_excerpt":body[:1500]}})
     return rows
 
-def github_queries(today=None):
-    """Sharpened discovery: real payout rails, recent, unassigned, few comments."""
+def github_queries(today=None,exclude=()):
+    """Sharpened discovery: real payout rails, recent, unassigned, few comments.
+    exclude: "owner/repo" names the opportunity engine found to be pure noise (bulk posters,
+    aggregators, mirrors); as many as fit are left out of each search, so a result window
+    that would be truncated reaches other repositories instead."""
     today=today or datetime.now(timezone.utc).date()
     d7=(today-timedelta(days=7)).isoformat()
     d21=(today-timedelta(days=21)).isoformat()
-    return [
-        # Algora's bot comments on every bounty; its emoji label matches in search but returns no items.
-        'is:issue is:open "algora.io" in:comments no:assignee comments:<8 created:>='+d21,
+    d30=(today-timedelta(days=30)).isoformat()
+    queries=[
+        # Algora's bot posts a comment on every bounty ("## 💎 $250 bounty ... Steps to solve ... /attempt"),
+        # matched here by its visible words ("algora.io" is only in link targets; the emoji label counts
+        # matches but returns no items). Algora attaches bounties to issues of any age, so this query asks
+        # for recent activity (updated), not a recent creation date: with created:>= 21 days it found nothing.
+        'is:issue is:open "steps to solve" attempt bounty in:comments no:assignee comments:<8 updated:>='+d30,
         "is:issue is:open label:bounty no:assignee comments:<6 created:>="+d21,
         'is:issue is:open "bounty" in:title no:assignee comments:<6 created:>='+d21,
         "is:issue is:open bounty crypto no:assignee comments:<6 created:>="+d7,
+        # Discovery hint only; the engine must read a recognized bot/maintainer comment.
+        "is:issue is:open opire bounty in:comments no:assignee comments:<8 updated:>="+d30,
     ]
+    return [with_exclusions(q,exclude) for q in queries]
 
-def retry_wait(retry_after,attempt):
+REPO_NAME=re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
+
+def with_exclusions(query,exclude):
+    """Append -repo: qualifiers for valid repository names, within GitHub's query length limit."""
+    added=0
+    for repo in exclude or ():
+        if added>=MAX_EXCLUDED_PER_QUERY: break
+        if not isinstance(repo,str) or not REPO_NAME.fullmatch(repo): continue
+        part=" -repo:"+repo
+        if len(query)+len(part)>MAX_QUERY_CHARS: continue
+        query+=part; added+=1
+    return query
+
+def load_exclusions(path,at=None,limit=12):
+    """Repositories the opportunity engine asked discovery to leave out (its working memory,
+    table discovery_exclusions). Opened read-only; a missing or older memory means no exclusions."""
+    if not path or not Path(path).is_file(): return []
+    at=at or now()
+    try:
+        con=sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True)
+        try:
+            rows=con.execute("SELECT repo FROM discovery_exclusions WHERE until > ? AND listings>=8 AND reason<>'agent_prompt_injection' ORDER BY listings DESC, repo LIMIT ?",
+                             (at,limit)).fetchall()
+        finally: con.close()
+    except sqlite3.Error as e:
+        LOG.warning("discovery exclusions unavailable (%s): searching without them",e)
+        return []
+    return [r[0] for r in rows if isinstance(r[0],str) and REPO_NAME.fullmatch(r[0])]
+
+def retry_wait(retry_after,attempt,reset_at=None,now_ts=None):
     """Seconds to wait before retrying a rate-limited search, or None to give up.
-    A numeric Retry-After is honoured in full; one longer than the job can afford ends the query."""
+    A numeric Retry-After is honoured in full; one longer than the job can afford ends the query.
+    Without one, an exhausted limit (X-RateLimit-Remaining: 0) waits until X-RateLimit-Reset."""
     if retry_after is not None and str(retry_after).strip().isdigit():
         wait=int(str(retry_after).strip())
+        return wait if wait<=MAX_RETRY_AFTER_SECONDS else None
+    if reset_at is not None and str(reset_at).strip().isdigit():
+        wait=max(1,int(str(reset_at).strip())-int(now_ts if now_ts is not None else time.time())+1)
         return wait if wait<=MAX_RETRY_AFTER_SECONDS else None
     return 30*(attempt+1)
 
 # Names for github_queries() positions, recorded per listing as discovery evidence.
-QUERY_NAMES=("algora_comments","bounty_label","bounty_title","bounty_crypto")
+QUERY_NAMES=("algora_comments","bounty_label","bounty_title","bounty_crypto","opire_comments")
 
 def merge_github(pages):
     """Merge several search responses, de-duplicating by issue URL. Each row records which
@@ -155,9 +255,10 @@ def save(con,source,rows):
     con.commit()
 
 class CryptoBountyHunter:
-    def __init__(self,wallet_config=None,db_path="bounties.sqlite3"):
+    def __init__(self,wallet_config=None,db_path="bounties.sqlite3",exclude_repos=()):
         self.wallet_config={}  # never store/use wallet secrets
         self.db_path=db_path
+        self.exclude_repos=list(exclude_repos or ())
         self.active_bounties={}
         self.completed_bounties={}
         self.earnings_tracker={"verified_earned_usd":0.0}
@@ -167,6 +268,8 @@ class CryptoBountyHunter:
         found=[]
         failures=[]
         partial=[]  # a source answered, but not completely: reported, never silently dropped
+        query_stats=[]  # per GitHub query: how much it found and how much of that was fetched
+        catalog={"status":"unavailable","source":PROGRAM_DIRECTORY,"platform_counts":{},"review_rows":[]}
         timeout=aiohttp.ClientTimeout(total=45)
         headers={"User-Agent":"Garcar-Bounty-Discovery/1.0"}
         try:
@@ -180,8 +283,9 @@ class CryptoBountyHunter:
                             page=await fetch(url,headers2)
                         except aiohttp.ClientResponseError as e:
                             if e.status in (403,429) and attempt<2:
-                                retry=(getattr(e,"headers",None) or {}).get("Retry-After")
-                                wait=retry_wait(retry,attempt)
+                                h=getattr(e,"headers",None) or {}
+                                reset=h.get("X-RateLimit-Reset") if str(h.get("X-RateLimit-Remaining"))=="0" else None
+                                wait=retry_wait(h.get("Retry-After"),attempt,reset)
                                 if wait is None: raise  # GitHub asked for a longer pause than this job can wait
                                 await asyncio.sleep(wait)
                                 attempt+=1
@@ -212,9 +316,18 @@ class CryptoBountyHunter:
                             rows=immunefi_rows(await fetch(IMMUNEFI,{}))
                         else:
                             pages,query_errors,calls=[],[],0
-                            for n,q in enumerate(github_queries()):
-                                fetched,total=0,None
-                                for page_no in range(1,SEARCH_MAX_PAGES+1):
+                            today=datetime.now(timezone.utc).date()
+                            plain=github_queries(today)
+                            for n,q in enumerate(github_queries(today,exclude=self.exclude_repos)):
+                                fetched,total,page_no=0,None,0
+                                applied=re.findall(r" -repo:(\S+)",q)  # what this query really leaves out
+                                stat={"name":QUERY_NAMES[n] if n<len(QUERY_NAMES) else "query_%d"%(n+1),
+                                      "total_count":None,"fetched":0,"pages":0,"truncated":False,"failed":False,
+                                      "excluded_repos":len(applied),"excluded":applied}
+                                query_stats.append(stat)
+                                page_limit=1 if stat["name"]=="opire_comments" else SEARCH_MAX_PAGES
+                                while page_no<page_limit:
+                                    page_no+=1
                                     if calls: await asyncio.sleep(SEARCH_SPACING_SECONDS)  # search API secondary rate limit
                                     calls+=1
                                     url=GITHUB+"?"+urlencode({"q":q,"per_page":100,"page":page_no,"sort":"created","order":"desc"})
@@ -222,9 +335,15 @@ class CryptoBountyHunter:
                                         page=await fetch_search(url,gh_headers)
                                     except (aiohttp.ClientError,ValueError,TimeoutError,json.JSONDecodeError) as e:
                                         status=getattr(e,"status","")
+                                        if status==422 and page_no==1 and q!=plain[n]:
+                                            # The exclusions made the query invalid: run it as written instead.
+                                            partial.append("github: query %d rejected its exclusions (422); ran without them"%(n+1))
+                                            q,page_no,stat["excluded_repos"],stat["excluded"]=plain[n],0,0,[]
+                                            continue
                                         query_errors.append("%s%s"%(type(e).__name__,status))
                                         partial.append("github: query %d page %d failed (%s%s)"%(n+1,page_no,type(e).__name__,status))
                                         LOG.warning("github query failed (%s %s): %s",type(e).__name__,status,q)
+                                        stat["failed"]=True
                                         break
                                     if not isinstance(page,dict): break
                                     page["_query"]=n
@@ -232,6 +351,7 @@ class CryptoBountyHunter:
                                     items=page.get("items") or []
                                     fetched+=len(items)
                                     total=page.get("total_count")
+                                    stat.update(total_count=total,fetched=fetched,pages=page_no)
                                     LOG.info("github query %d page %d: total_count=%s items=%s incomplete=%s",n+1,page_no,
                                              total,len(items),page.get("incomplete_results"))
                                     if page.get("incomplete_results") is True:
@@ -239,6 +359,7 @@ class CryptoBountyHunter:
                                     if len(items)<100 or not isinstance(total,int) or fetched>=total: break
                                 else:
                                     if isinstance(total,int) and fetched<total:
+                                        stat["truncated"]=True
                                         partial.append("github: query %d truncated at %d of %d results"%(n+1,fetched,total))
                             if not pages: raise ValueError("all GitHub queries failed: "+",".join(query_errors))
                             rows=merge_github(pages)
@@ -251,11 +372,27 @@ class CryptoBountyHunter:
                         LOG.error(msg)
                         con.execute("INSERT INTO scan_runs VALUES (?,?,?,?,?)",(now(),source,"failed",0,msg[:1000]))
                         con.commit()
+                # Optional metadata feed: no GitHub token, no scope assets, no effect on core export.
+                try:
+                    catalog=program_directory(await fetch(PROGRAM_DIRECTORY,{}))
+                    LOG.info("community program directory: %d unverified program hints",catalog["listed_hints"])
+                except (aiohttp.ClientError,ValueError,TimeoutError) as e:
+                    catalog["error"]=type(e).__name__
+                    LOG.warning("community program directory unavailable (%s)",type(e).__name__)
         finally:
             con.close()
         self.active_bounties={r["id"]:r for r in found}
         if len(failures)==2: raise RuntimeError("Both live sources failed: "+"; ".join(failures))
+        # Only exclusions a query actually ran with: GitHub fits at most MAX_EXCLUDED_PER_QUERY per
+        # query, and a query that rejected its exclusions (422) ran without them.
+        for stat in query_stats:
+            if not stat["pages"]:
+                stat["excluded_repos"],stat["excluded"]=0,[]
+        applied={r for s in query_stats for r in s.get("excluded") or []}
         return {"scanned_at":now(),"discovered":len(found),"source_errors":failures+partial,
+            "query_stats":query_stats,"excluded_repos":[r for r in self.exclude_repos if r in applied],
+            "exclusions_configured":list(self.exclude_repos),
+            "additional_security_catalog":catalog,
             "top":sorted(found,key=lambda r:r["reward_max_usd"] or 0,reverse=True)}
 
     async def evaluate_bounty_profitability(self,bounty):
@@ -288,8 +425,12 @@ def main():
     p.add_argument("--db",default="bounties.sqlite3")
     p.add_argument("--output")
     p.add_argument("--limit",type=int,default=100)
+    p.add_argument("--exclude-from",metavar="MEMORY_DB",
+                   help="opportunity-engine memory: leave out the noise repositories it recorded")
     args=p.parse_args()
-    h=CryptoBountyHunter(db_path=args.db)
+    exclude=load_exclusions(args.exclude_from) if args.command=="scan" else []
+    if exclude: LOG.info("leaving %d noise repositories out of GitHub search: %s",len(exclude),", ".join(exclude))
+    h=CryptoBountyHunter(db_path=args.db,exclude_repos=exclude)
     if args.command=="scan":
         result=asyncio.run(h.scan_bounty_platforms())
         result["top"]=result["top"][:max(0,args.limit)]

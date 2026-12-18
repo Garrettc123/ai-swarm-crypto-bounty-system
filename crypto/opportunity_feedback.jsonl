@@ -1,0 +1,8 @@
+# Outcomes the RHNS opportunity engine learns from, one JSON object per line. Lines starting with # are ignored.
+# Record one with: python crypto/opportunity_engine.py feedback --id <issue URL> --outcome paid --usd 300
+# Fields: id (issue URL or github:owner/repo/issues/N), outcome (paid, real, not_real, scam), usd (optional), note, at.
+#   paid      you were paid; the owner becomes a proven payer
+#   real      a genuine paid offer, whether or not you took it
+#   not_real  no cash was really on offer (vetoes the listing)
+#   scam      fees, wallet requests or a trap (vetoes every listing of that owner)
+# Each line is learned from once; the engine's memory remembers which lines it has read.

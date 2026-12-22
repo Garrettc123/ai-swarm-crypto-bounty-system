@@ -676,8 +676,12 @@ CODE_SPAN = re.compile(r"\x60\x60\x60.*?(?:\x60\x60\x60|$)|\x60[^\x60\n]*\x60|<c
 # Generic bot onboarding instructions and product prices are not an issue-specific offer.
 OPIRE_HELP = re.compile(r"<details\b[^>]*>\s*<summary\b[^>]*>\s*This repo is using Opire\b.*?(?:</details\s*>|$)",
                         re.I | re.S)
+# A product's price is the phrase and the amount right after it ("Subscription price: $20/month",
+# "paid tool, US$9"). A reward word ends the search for that amount, so a reward stated on the same
+# line keeps its own ("[Bounty $300] Fix subscription price rounding").
 PRODUCT_PRICE = re.compile(r"\b(?:maker disclosure|paid (?:tool|product|software|subscription)|"
-                           r"product (?:price|page)|subscription price|purchase price)\b", re.I)
+                           r"product (?:price|page)|subscription price|purchase price)\b"
+                           r"(?:(?:(?!%s)[^\n.;!?]){0,25}?%s)?" % (_REWARD_WORD, _AMOUNT), re.I)
 
 
 
@@ -685,9 +689,9 @@ def offered_amounts(title: str, body: str, extra_text: str = "") -> list:
     """Cash amounts stated as this issue's reward, as [{"source", "amount", "usd"}]. Text quoted as code
     ("`We offer rewards up to $50,000`" from a README) is a quotation, not this issue's offer."""
     title, body, extra_text = (CODE_SPAN.sub(" ", OPIRE_HELP.sub(" ", t)) for t in (title, body, extra_text))
-    # Discard promotional lines, not separate affirmative reward lines in the same listing.
-    title, body, extra_text = ("\n".join(line for line in t.splitlines() if not PRODUCT_PRICE.search(line))
-                               for t in (title, body, extra_text))
+    # Blank out product prices, not the lines they are on: a reward beside a price still counts.
+    # The blank keeps the text's length, so the distance between a reward word and its amount is unchanged.
+    title, body, extra_text = (PRODUCT_PRICE.sub(lambda m: " " * len(m.group(0)), t) for t in (title, body, extra_text))
     found = [("title", m.group("a")) for m in TITLE_AMOUNT.finditer(title)]
     for source, text in (("title", title), ("body", body), ("comments", extra_text)):
         for m in OFFERED_AMOUNT.finditer(text):
@@ -777,14 +781,28 @@ def perceive_rail(row: dict, extra_text: str = "") -> Perception:
                                      "posted_by_maintainer": posted_by_maintainer})
 
 
+AWARD_CONDITION = re.compile(r"\b(?:not|never|nobody|no one|pending|if|whether|until|yet|"
+                             r"will|would|could|might|should|once)\b", re.I)
+# A Markdown quote ("> ...") or a line that opens a quotation is someone else's words.
+QUOTED_LINE = re.compile(r"[^\w@>\"'“‘]*[>\"'“‘]")
+QUOTED_SPAN = re.compile(r"[\"“][^\"“”\n]*[\"”]")
+# Clauses end at a semicolon or a sentence end, not at a comma: a conditional opener
+# ("Once merged, @dev has been awarded $50") stays in the clause it qualifies.
+CLAUSE_END = re.compile(r";|[.!](?=\s|$)")
+
+
 def affirmative_award(body: str) -> bool:
     # Reject conditional, negative, quoted and interrogative notices rather than matching a
-    # positive-looking substring in them. A standalone affirmative notice can close the listing.
+    # positive-looking substring in them. A standalone affirmative notice can close the listing,
+    # also when a separate clause on its line adds something ("@dev has been awarded $300; we will close this").
     for line in CODE_SPAN.sub(" ", body).splitlines():
-        if "?" in line or re.search(r"\b(?:not|never|nobody|no one|pending|if|whether|until|yet|will|would|could|might|should|once)\b", line, re.I):
+        if "?" in line or QUOTED_LINE.match(line):
             continue
-        if AWARD_NOTICE.match(re.sub(r"^[^\w@>\"']*(?:(?:the|we)\s+)?", "", line, flags=re.I)):
-            return True
+        for clause in CLAUSE_END.split(QUOTED_SPAN.sub(" ", line)):
+            if AWARD_CONDITION.search(clause):
+                continue
+            if AWARD_NOTICE.match(re.sub(r"^[^\w@>\"']*(?:(?:the|we|have)\s+)*", "", clause, flags=re.I)):
+                return True
     return False
 
 

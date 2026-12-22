@@ -605,6 +605,25 @@ class LiveScanRegressionTests(unittest.TestCase):
         self.assertEqual([o["usd"] for o in offers], [300])
         self.assertEqual(e.offered_amounts("Fix parser", "<code>Reward: $500</code>"), [])
 
+    def test_a_reward_beside_a_product_price_still_counts(self):
+        # Only the price is removed: a reward stated on the same line as a product-price phrase still counts.
+        def usd(title, body="", comments=""):
+            return [o["usd"] for o in e.offered_amounts(title, body, comments)]
+        self.assertEqual(usd("[Bounty $300] Fix subscription price rounding"), [300])
+        self.assertEqual(usd("Fix rounding", "Bounty: $300 to fix the subscription price calculation."), [300])
+        self.assertEqual(usd("Fix rounding", "", "Bounty: $300 to fix the subscription price calculation."), [300])
+        self.assertEqual(usd("Fix rounding", "Paid subscription, $20/month. Bounty: $300 for the fix"), [300])
+        # A reward word ends the search for the price's amount, so the reward keeps its own.
+        self.assertEqual(usd("Fix the subscription price rounding bug, bounty $300"), [300])
+        self.assertEqual(usd("Fix rounding", "Subscription price: $20/month"), [])
+        self.assertEqual(usd("Fix rounding", "$20/month subscription price, paid monthly"), [])
+        # The listing keeps its reward and its decision: the same as without the price phrase.
+        priced, plain = row(7001, "[Bounty $300] Fix subscription price rounding"), row(7002, "[Bounty $300] Fix rounding")
+        reader = FakeReader({**routes("acme", "lib", 7001), **routes("acme", "lib", 7002)})
+        ds = self.decide([priced, plain], reader)
+        self.assertEqual(ds[priced["id"]]["reward_usd"], 300)
+        self.assertEqual(ds[priced["id"]]["decision"], ds[plain["id"]]["decision"])
+
     def test_offered_amount_forms(self):
         cases = {("Fix parser", "Bounty: $300"): 300, ("Fix parser", "## 💎 $250 bounty"): 250,
                  ("[$150] Fix parser", ""): 150, ("Fix parser (25 USDC)", ""): 25,

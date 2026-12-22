@@ -239,8 +239,34 @@ def database(path):
     con=sqlite3.connect(path)
     con.execute("CREATE TABLE IF NOT EXISTS opportunities (id TEXT PRIMARY KEY, platform TEXT, title TEXT, url TEXT, reward_max_usd REAL, status TEXT, first_seen TEXT, last_seen TEXT)")
     con.execute("CREATE TABLE IF NOT EXISTS scan_runs (at TEXT, source TEXT, status TEXT, found INTEGER, error TEXT)")
+    merged=canonical_github_ids(con)
     con.commit()
+    if merged: LOG.info("stored GitHub listing IDs moved to lowercase: %d",merged)
     return con
+
+def canonical_github_ids(con):
+    """GitHub IDs kept the URL's case until github_rows() lowercased them, so an older database
+    holds rows a rescan would not update: it would add a second row for the same issue. Rename
+    those rows to the lowercase ID. Rows that then share an ID become one row with the earliest
+    first_seen, the latest last_seen and the most recently seen listing details.
+    Returns how many lowercase IDs were written."""
+    ids=[r[0] for r in con.execute("SELECT id FROM opportunities WHERE id LIKE 'github:%'")]
+    groups={}
+    for id_ in ids:
+        groups.setdefault(id_.lower(),[]).append(id_)
+    written=0
+    for key,members in groups.items():
+        if members==[key]: continue
+        rows=con.execute("SELECT id,platform,title,url,reward_max_usd,status,first_seen,last_seen FROM opportunities "
+                         "WHERE id IN (%s)"%",".join("?"*len(members)),members).fetchall()
+        # Most recently seen wins; on a tie, the row the current code wrote (already lowercase).
+        latest=max(rows,key=lambda r:(r[7] or "",r[0]==key))
+        first=min((r[6] for r in rows if r[6]),default=None)
+        last=max((r[7] for r in rows if r[7]),default=None)
+        con.executemany("DELETE FROM opportunities WHERE id=?",[(m,) for m in members])
+        con.execute("INSERT INTO opportunities VALUES (?,?,?,?,?,?,?,?)",(key,)+tuple(latest[1:6])+(first,last))
+        written+=1
+    return written
 
 def save(con,source,rows):
     timestamp=now()

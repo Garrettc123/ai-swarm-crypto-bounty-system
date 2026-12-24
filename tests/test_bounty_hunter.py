@@ -1,8 +1,11 @@
 import asyncio
 import importlib.util
+import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 file_path=Path(__file__).resolve().parents[1]/"crypto"/"bounty_hunter.py"
 spec=importlib.util.spec_from_file_location("bounty_hunter",file_path)
@@ -21,6 +24,88 @@ class BountyTests(unittest.TestCase):
     def test_github_ids_use_canonical_case(self):
         rows=b.github_rows({"items":[{"html_url":"https://github.com/Acme/Issues/issues/42","title":"Bounty"}]})
         self.assertEqual(rows[0]["id"],"github:acme/issues/issues/42")
+
+    def older_database(self,folder,rows=1):
+        path=str(Path(folder)/"bounties.db")
+        con=b.database(path)
+        con.executemany("INSERT INTO opportunities VALUES (?,?,?,?,?,?,?,?)",[
+            ("github:Acme/Widgets/issues/%d"%n,"github","Bounty: $50","https://github.com/Acme/Widgets/issues/%d"%n,
+             50,"listed_not_validated","2026-11-01T00:00:00+00:00","2026-11-20T00:00:00+00:00") for n in range(rows)])
+        con.commit()
+        con.close()
+        return path
+
+    def test_two_commands_can_open_an_older_database_at_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=self.older_database(folder,rows=50)
+            real,begun=b.canonical_github_ids,threading.Barrier(2,timeout=1)
+            def both_reading(con):
+                """Wait for the other command to get this far too. Only without the write lock can it."""
+                try: begun.wait()
+                except threading.BrokenBarrierError: pass
+                return real(con)
+            errors=[]
+            def open_it():
+                try: b.database(path).close()
+                except sqlite3.Error as e: errors.append(e)
+            with patch.object(b,"canonical_github_ids",both_reading):
+                threads=[threading.Thread(target=open_it) for _ in range(2)]
+                for t in threads: t.start()
+                for t in threads: t.join()
+            self.assertEqual(errors,[])
+            self.assertTrue(begun.broken)  # they were never both past the lock
+            con=b.database(path)
+            self.assertEqual(con.execute("SELECT COUNT(*),SUM(id=lower(id)) FROM opportunities").fetchone(),(50,50))
+            con.close()
+
+    def test_a_failed_migration_changes_nothing_and_releases_the_database(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=self.older_database(folder)
+            def fails(con):
+                con.execute("DELETE FROM opportunities")
+                raise RuntimeError("stopped")
+            with patch.object(b,"canonical_github_ids",fails), self.assertRaises(RuntimeError):
+                b.database(path)
+            other=sqlite3.connect(path,timeout=0)
+            other.execute("BEGIN IMMEDIATE")  # nobody holds it
+            self.assertEqual(other.execute("SELECT id FROM opportunities").fetchall(),[("github:Acme/Widgets/issues/0",)])
+            other.close()
+
+    def test_mixed_case_ids_from_an_older_database_merge_into_one_row(self):
+        # Before IDs were lowercased they kept the URL's case. A rescan must update that row,
+        # not add a second one, and the listing's history must survive.
+        cols="id,platform,title,url,reward_max_usd,status,first_seen,last_seen"
+        with tempfile.TemporaryDirectory() as folder:
+            path=str(Path(folder)/"bounties.db")
+            con=b.database(path)
+            con.executemany("INSERT INTO opportunities VALUES (?,?,?,?,?,?,?,?)",[
+                ("github:Acme/Widgets/issues/7","github","Bounty: $50","https://github.com/Acme/Widgets/issues/7",
+                 50,"listed_not_validated","2026-11-01T00:00:00+00:00","2026-11-20T00:00:00+00:00"),
+                ("github:acme/Widgets/issues/7","github","Bounty: $60","https://github.com/acme/Widgets/issues/7",
+                 60,"listed_not_validated","2026-11-05T00:00:00+00:00","2026-11-25T00:00:00+00:00"),
+                ("github:Acme/Gears/issues/2","github","Bounty: $20","https://github.com/Acme/Gears/issues/2",
+                 20,"listed_not_validated","2026-11-02T00:00:00+00:00","2026-11-03T00:00:00+00:00"),
+                ("immunefi:Example","immunefi","Example",None,1000,"live","2026-11-01T00:00:00+00:00",
+                 "2026-11-01T00:00:00+00:00")])
+            con.commit()
+            con.close()
+            con=b.database(path)
+            got={r[0]:r for r in con.execute("SELECT "+cols+" FROM opportunities")}
+            self.assertEqual(sorted(got),["github:acme/gears/issues/2","github:acme/widgets/issues/7","immunefi:Example"])
+            widgets=got["github:acme/widgets/issues/7"]
+            # Details from the most recently seen row; the earliest first_seen and latest last_seen.
+            self.assertEqual(widgets[2:5],("Bounty: $60","https://github.com/acme/Widgets/issues/7",60))
+            self.assertEqual(widgets[6:],("2026-11-01T00:00:00+00:00","2026-11-25T00:00:00+00:00"))
+            self.assertEqual(got["github:acme/gears/issues/2"][6:],("2026-11-02T00:00:00+00:00","2026-11-03T00:00:00+00:00"))
+            self.assertEqual(b.canonical_github_ids(con),0)  # already canonical: nothing to do
+            b.save(con,"github",b.github_rows({"items":[
+                {"html_url":"https://github.com/Acme/Widgets/issues/7","title":"Bounty: $75"}]}))
+            rows=con.execute("SELECT "+cols+" FROM opportunities WHERE id LIKE 'github:acme/widgets/%'").fetchall()
+            con.close()
+            self.assertEqual(len(rows),1)
+            self.assertEqual(rows[0][4],75)
+            self.assertEqual(rows[0][6],"2026-11-01T00:00:00+00:00")
+            self.assertEqual(b.CryptoBountyHunter(db_path=path).get_earnings_report()["listed_opportunities"],3)
 
     def test_directory_hints_are_allowlisted_deduplicated_and_metadata_only(self):
         data={"programs":[

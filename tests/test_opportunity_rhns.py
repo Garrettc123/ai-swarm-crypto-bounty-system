@@ -176,6 +176,41 @@ class KnowledgeGraphTests(unittest.TestCase):
                          (False, None))
         self.assertEqual(award("@dev has been awarded $50", user={"login": "someone", "type": "User"}), (False, None))
 
+    def test_award_notices_are_read_clause_by_clause(self):
+        def award(body, assoc="NONE", user=ALGORA_BOT):
+            return e.perceive_activity(good(1), [{"body": body, "author_association": assoc, "user": user}],
+                                       NOW).signals["award_notice"]
+        # A separate clause on the same line does not hide an affirmative notice.
+        self.assertTrue(award("@dev has been awarded $300; we will close this issue shortly."))
+        self.assertTrue(award("@dev has been awarded $300. We will close this issue shortly."))
+        self.assertTrue(award("We have awarded the bounty to @dev", "MEMBER", {"login": "m", "type": "User"}))
+        # Commas do not end a clause, so a conditional opener still qualifies the notice; quotes stay quotes.
+        for body in ("Once merged, @dev has been awarded $50", "We will award it soon; @dev has not been awarded yet",
+                     "> Done. @dev has been awarded $50", "Thanks. \"Done. @dev has been awarded $50\" was the old text",
+                     "Thanks. 'Done. @dev has been awarded $50' was the old text",
+                     "Thanks. ‘Done. We’ve checked. @dev has been awarded $50’ was the old text",
+                     "Thanks. 'Done. We've checked. @dev has been awarded $50' was the old text",
+                     "We have not awarded the bounty to @dev"):
+            self.assertFalse(award(body), body)
+        # Apostrophes are not quotation marks.
+        for body in ("We've checked and it's fine. @dev has been awarded $50. That's all, don't reopen.",
+                     "We’ve checked and it’s fine. @dev has been awarded $50. That’s all, don’t reopen.",
+                     "It's done. @dev has been awarded $50 after the devs' review.",
+                     "The devs' review is done. @dev has been awarded $50; it's the devs' decision."):
+            self.assertTrue(award(body), body)
+
+    def test_the_award_amount_comes_from_the_notice_itself(self):
+        def usd(body):
+            got = e.perceive_activity(good(1), [{"body": body, "author_association": "NONE", "user": ALGORA_BOT}], NOW)
+            self.assertTrue(got.signals["award_notice"], body)
+            return got.signals["award_usd"]
+        self.assertEqual(usd("Initial estimate: $500; @dev has been awarded $300"), 300)
+        self.assertEqual(usd("🎉 @dev has been awarded $50 by Acme! Next bounty: $900"), 50)
+        self.assertEqual(usd("Initial estimate: $500.\n@dev has been awarded $300"), 300)
+        self.assertEqual(usd("@dev has been awarded the bounty. @dev has been awarded $75"), 75)
+        # The notice names no amount, so none is known. The estimate is not it.
+        self.assertIsNone(usd("Initial estimate: $500; the bounty has been awarded to @dev"))
+
     def test_only_your_recorded_payment_exempts_an_owner_from_the_trap_pattern(self):
         p = {m: e.Perception(m, False) for m in e.MODALITIES}
         p["text"], p["labels"], p["rail"] = e.perceive_text(good(1)), e.perceive_labels(good(1)), e.perceive_rail(good(1))

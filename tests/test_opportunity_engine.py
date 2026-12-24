@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -604,6 +605,106 @@ class LiveScanRegressionTests(unittest.TestCase):
         offers = e.offered_amounts("Fix parser", body + "\nBounty: $300 for this fix")
         self.assertEqual([o["usd"] for o in offers], [300])
         self.assertEqual(e.offered_amounts("Fix parser", "<code>Reward: $500</code>"), [])
+
+    def test_a_reward_beside_a_product_price_still_counts(self):
+        # Only the price is removed: a reward stated on the same line as a product-price phrase still counts.
+        def usd(title, body="", comments=""):
+            return [o["usd"] for o in e.offered_amounts(title, body, comments)]
+        self.assertEqual(usd("[Bounty $300] Fix subscription price rounding"), [300])
+        self.assertEqual(usd("Fix rounding", "Bounty: $300 to fix the subscription price calculation."), [300])
+        self.assertEqual(usd("Fix rounding", "", "Bounty: $300 to fix the subscription price calculation."), [300])
+        self.assertEqual(usd("Fix rounding", "Paid subscription, $20/month. Bounty: $300 for the fix"), [300])
+        # A reward word ends the search for the price's amount, so the reward keeps its own.
+        self.assertEqual(usd("Fix the subscription price rounding bug, bounty $300"), [300])
+        self.assertEqual(usd("Fix rounding", "Subscription price: $20/month"), [])
+        self.assertEqual(usd("Fix rounding", "$20/month subscription price, paid monthly"), [])
+        # The listing keeps its reward and its decision: the same as without the price phrase.
+        priced, plain = row(7001, "[Bounty $300] Fix subscription price rounding"), row(7002, "[Bounty $300] Fix rounding")
+        reader = FakeReader({**routes("acme", "lib", 7001), **routes("acme", "lib", 7002)})
+        ds = self.decide([priced, plain], reader)
+        self.assertEqual(ds[priced["id"]]["reward_usd"], 300)
+        self.assertEqual(ds[priced["id"]]["decision"], ds[plain["id"]]["decision"])
+
+    def test_an_amount_named_as_the_reward_is_never_read_as_a_price(self):
+        # "$300 bounty" names its own amount, so a price phrase before it does not swallow it.
+        def usd(title, body=""):
+            return sorted({o["usd"] for o in e.offered_amounts(title, body)})
+        for title, body in (("Fix product page crash, $300 bounty", ""), ("Fix product page ($300 bounty)", ""),
+                            ("Crash", "The product page crashes, $300 bounty for a fix"),
+                            ("Paid software needs a fix - 300 USDC bounty", ""),
+                            ("Fix purchase price rounding: $300 reward", "")):
+            self.assertEqual(usd(title, body), [300], (title, body))
+        # A reward word that brings its own amount leaves the earlier amount a price.
+        self.assertEqual(usd("Fix rounding", "Purchase price $40, bounty $300"), [300])
+        self.assertEqual(usd("Fix rounding", "Purchase price $40 bounty $300"), [300])
+        # "paid" and "payment" describe a price as often as a reward, so they do not turn a price into an offer.
+        self.assertEqual(usd("Fix rounding", "Paid tool, $20 paid monthly"), [])
+        self.assertEqual(usd("Fix rounding", "Subscription price $20 payment fails"), [])
+        # The listing is decided like the same one without the price phrase.
+        priced = row(7003, "Fix product page crash, $300 bounty")
+        plain = row(7004, "Fix page crash, $300 bounty")
+        ds = self.decide([priced, plain], FakeReader({**routes("acme", "lib", 7003), **routes("acme", "lib", 7004)}))
+        self.assertEqual(ds[priced["id"]]["reward_usd"], 300)
+        self.assertEqual(ds[priced["id"]]["decision"], ds[plain["id"]]["decision"])
+
+    def test_a_price_is_read_as_one_on_either_side_of_its_phrase(self):
+        def usd(title, body=""):
+            return sorted({o["usd"] for o in e.offered_amounts(title, body)})
+        # "Paid" beside a billing period describes the price, not a reward.
+        for body in ("Subscription price paid monthly: $20", "Subscription price, paid $20/month",
+                     "Purchase price paid per seat $20", "Subscription price: payment every month, $20"):
+            self.assertEqual(usd("Fix rounding", body), [], body)
+        for title in ("Fix checkout ($20 subscription price)", "Fix checkout [$20/month subscription price]",
+                      "Fix checkout (20 USD purchase price)", "Fix the $20 paid subscription"):
+            self.assertEqual(usd(title), [], title)
+        # An independent reward on the same line keeps its own amount.
+        for title, body in (("Fix checkout ($20 subscription price), $300 bounty", ""),
+                            ("[$300] Fix checkout ($20 subscription price)", ""),
+                            ("Fix checkout ($20 subscription price) [$300]", ""),
+                            ("Bounty $300 subscription price rounding", ""),
+                            ("Fix", "Bounty: $300 for the $20 subscription price bug"),
+                            ("Fix", "Subscription price paid monthly, $300 bounty for a fix"),
+                            ("Fix", "Subscription price is wrong, pays $300")):
+            self.assertEqual(usd(title, body), [300], (title, body))
+
+    def test_every_price_in_a_list_of_prices_is_a_price(self):
+        def usd(title, body=""):
+            return sorted({o["usd"] for o in e.offered_amounts(title, body)})
+        for body in ("Subscription price: $20/month or $200/year, paid monthly",
+                     "Subscription price: $20 paid monthly, $200 paid yearly",
+                     "Subscription price: $20/month; $200/year paid upfront",
+                     "Subscription price: $20/month ($200/year), paid monthly",
+                     "Subscription price: 20 USD or 200 USD paid yearly",
+                     "Product price: $20, $50 or $90 paid per seat", "Paid tool, US$9 or US$90 paid yearly",
+                     "Subscription price: $20 for 1 seat or $90 for 5 seats, paid monthly",
+                     "Subscription price $20 or $200 payment fails"):
+            self.assertEqual(usd("Fix rounding", body), [], body)
+        for title in ("Fix checkout ($20 or $200 subscription price)", "Fix checkout ($20 subscription price or $200/year)",
+                      "Fix checkout (subscription price $20 or $200)", "Fix checkout ($20 or $30 paid tool)"):
+            self.assertEqual(usd(title), [], title)
+        # A reward after the prices keeps its amount, and none of theirs.
+        for body in ("Subscription price $20 or $200, reward $300", "Subscription price: $20 or $200, pays $300",
+                     "Subscription price $20 or $200, bounty $300 paid monthly", "Subscription price $20 or $300 bounty",
+                     "Subscription price $20 and $300 paid for a fix", "Purchase price $40; $300 paid on merge",
+                     "Subscription price $20, and $300 payment for a fix",
+                     "Subscription price $20/month or $200/year. Bounty: $300",
+                     "Subscription price $20/month or $300/month bounty", "Bounty $300 or $20 subscription price credit"):
+            self.assertEqual(usd("Fix rounding", body), [300], body)
+        for title in ("Fix checkout (subscription price $20) [$300]", "Fix subscription price $20 [$300]"):
+            self.assertEqual(usd(title), [300], title)  # a bracket ends the list of prices
+        # The listing is not ranked as one that offers cash.
+        priced = row(7005, "Fix rounding", body="Subscription price: $20/month or $200/year, paid monthly")
+        ds = self.decide([priced], FakeReader(routes("acme", "lib", 7005)))
+        self.assertIsNone(ds[priced["id"]]["reward_usd"])
+
+    def test_a_comment_full_of_prices_is_read_quickly(self):
+        # Comments are written by strangers and can be 65,000 characters long.
+        begun = time.monotonic()
+        for text in ("paid tool paid $2 ", "$2 subscription price ", "'$2 a ", "$2 or ", "subscription price $2 or $2 "):
+            text *= 65000 // len(text)
+            e.offered_amounts("Fix", text)
+            e.award_clauses(text)
+        self.assertLess(time.monotonic() - begun, 5)  # it took a quarter of a minute when each price reread them all
 
     def test_offered_amount_forms(self):
         cases = {("Fix parser", "Bounty: $300"): 300, ("Fix parser", "## 💎 $250 bounty"): 250,

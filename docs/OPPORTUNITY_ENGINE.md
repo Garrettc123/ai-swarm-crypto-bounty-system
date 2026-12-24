@@ -83,7 +83,9 @@ exception to the owner-wide veto: an owner you recorded a `paid` outcome for. Th
 one, and a listing that itself contains a trap is still vetoed.
 
 A bounty that was already awarded is vetoed. The notice must be affirmative (`@user has been awarded`, `bounty paid
-to @user`; not "has not been awarded yet") and written by a maintainer or a known bounty bot. Neither a bot's notice nor a maintainer's statement establishes a settlement or binds the payer to the owner.
+to @user`, `we have awarded the bounty to @user`; not "has not been awarded yet") and written by a maintainer or a
+known bounty bot. Each clause of a line is read on its own (clauses end at a semicolon or a sentence end, not at a
+comma, so "Once merged, @user has been awarded" stays conditional); quotations, in double or single quotes, and questions never count. The amount recorded is the one in the notice itself, if it states one. Neither a bot's notice nor a maintainer's statement establishes a settlement or binds the payer to the owner.
 Both can end the listing, but only explicit human payment feedback informs owner-wide payer history.
 
 ## Decisions
@@ -188,7 +190,11 @@ seconds. Each query logs its match and item counts, results are de-duplicated, a
 comment count, assignees, author association, created date and a body excerpt) are kept for the engine.
 A fifth query looks for Opire-related bounty comments on recently updated, unassigned issues (at most one
 page per scan). A discovery match is not evidence of payment: trusted comment evidence still has to be read.
-Product-price lines and generic Opire onboarding examples are excluded from issue-specific reward extraction.
+Product prices (the price phrase and the amount right beside it, such as "Subscription price: $20/month",
+"Subscription price paid monthly: $20" or "($20 subscription price)", and the other prices listed with it, such as
+"$20/month or $200/year, paid monthly") and
+generic Opire onboarding examples are excluded from issue-specific reward extraction; a reward stated on the same
+line still counts ("[Bounty $300] Fix subscription price rounding", "Fix product page crash, $300 bounty").
 Opire creators arrange payment directly; a merge is not payment confirmation. The documented `/try` command
 counts as competition when Opire context is present; see https://docs.opire.dev/overview/commands and
 https://docs.opire.dev/rewards/pricing. An immediate-pursuit decision also requires a current successful

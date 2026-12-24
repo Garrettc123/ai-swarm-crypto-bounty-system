@@ -678,11 +678,13 @@ OPIRE_HELP = re.compile(r"<details\b[^>]*>\s*<summary\b[^>]*>\s*This repo is usi
                         re.I | re.S)
 # A product's price is the phrase and the amount right after it ("Subscription price: $20/month",
 # "paid tool, US$9"). A reward word ends the search for that amount, so a reward stated on the same
-# line keeps its own ("[Bounty $300] Fix subscription price rounding").
+# line keeps its own ("[Bounty $300] Fix subscription price rounding"). So does an amount that a reward
+# noun names ("Fix product page crash, $300 bounty"), unless the noun brings its own ("price $40, bounty $300").
+_NAMED_REWARD = (r"%s[^\w\n.;!?$€£]{0,3}(?:(?:bount(?:y|ies)|rewards?|prize|payout)\b|💎|💰|💵)"
+                 r"(?![^\n.;!?]{0,12}?%s)" % (_AMOUNT, _AMOUNT))
 PRODUCT_PRICE = re.compile(r"\b(?:maker disclosure|paid (?:tool|product|software|subscription)|"
                            r"product (?:price|page)|subscription price|purchase price)\b"
-                           r"(?:(?:(?!%s)[^\n.;!?]){0,25}?%s)?" % (_REWARD_WORD, _AMOUNT), re.I)
-
+                           r"(?:(?:(?!%s)[^\n.;!?]){0,25}?(?!%s)%s)?" % (_REWARD_WORD, _NAMED_REWARD, _AMOUNT), re.I)
 
 
 def offered_amounts(title: str, body: str, extra_text: str = "") -> list:

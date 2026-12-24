@@ -624,6 +624,28 @@ class LiveScanRegressionTests(unittest.TestCase):
         self.assertEqual(ds[priced["id"]]["reward_usd"], 300)
         self.assertEqual(ds[priced["id"]]["decision"], ds[plain["id"]]["decision"])
 
+    def test_an_amount_named_as_the_reward_is_never_read_as_a_price(self):
+        # "$300 bounty" names its own amount, so a price phrase before it does not swallow it.
+        def usd(title, body=""):
+            return sorted({o["usd"] for o in e.offered_amounts(title, body)})
+        for title, body in (("Fix product page crash, $300 bounty", ""), ("Fix product page ($300 bounty)", ""),
+                            ("Crash", "The product page crashes, $300 bounty for a fix"),
+                            ("Paid software needs a fix - 300 USDC bounty", ""),
+                            ("Fix purchase price rounding: $300 reward", "")):
+            self.assertEqual(usd(title, body), [300], (title, body))
+        # A reward word that brings its own amount leaves the earlier amount a price.
+        self.assertEqual(usd("Fix rounding", "Purchase price $40, bounty $300"), [300])
+        self.assertEqual(usd("Fix rounding", "Purchase price $40 bounty $300"), [300])
+        # "paid" and "payment" describe a price as often as a reward, so they do not turn a price into an offer.
+        self.assertEqual(usd("Fix rounding", "Paid tool, $20 paid monthly"), [])
+        self.assertEqual(usd("Fix rounding", "Subscription price $20 payment fails"), [])
+        # The listing is decided like the same one without the price phrase.
+        priced = row(7003, "Fix product page crash, $300 bounty")
+        plain = row(7004, "Fix page crash, $300 bounty")
+        ds = self.decide([priced, plain], FakeReader({**routes("acme", "lib", 7003), **routes("acme", "lib", 7004)}))
+        self.assertEqual(ds[priced["id"]]["reward_usd"], 300)
+        self.assertEqual(ds[priced["id"]]["decision"], ds[plain["id"]]["decision"])
+
     def test_offered_amount_forms(self):
         cases = {("Fix parser", "Bounty: $300"): 300, ("Fix parser", "## 💎 $250 bounty"): 250,
                  ("[$150] Fix parser", ""): 150, ("Fix parser (25 USDC)", ""): 25,

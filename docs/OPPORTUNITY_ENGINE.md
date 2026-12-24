@@ -192,7 +192,7 @@ A fifth query looks for Opire-related bounty comments on recently updated, unass
 page per scan). A discovery match is not evidence of payment: trusted comment evidence still has to be read.
 Product prices (the price phrase and the amount right after it, such as "Subscription price: $20/month") and
 generic Opire onboarding examples are excluded from issue-specific reward extraction; a reward stated on the same
-line still counts ("[Bounty $300] Fix subscription price rounding").
+line still counts ("[Bounty $300] Fix subscription price rounding", "Fix product page crash, $300 bounty").
 Opire creators arrange payment directly; a merge is not payment confirmation. The documented `/try` command
 counts as competition when Opire context is present; see https://docs.opire.dev/overview/commands and
 https://docs.opire.dev/rewards/pricing. An immediate-pursuit decision also requires a current successful

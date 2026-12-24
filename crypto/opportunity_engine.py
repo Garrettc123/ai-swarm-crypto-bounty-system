@@ -682,18 +682,34 @@ OPIRE_HELP = re.compile(r"<details\b[^>]*>\s*<summary\b[^>]*>\s*This repo is usi
 # noun names ("Fix product page crash, $300 bounty"), unless the noun brings its own ("price $40, bounty $300").
 _NAMED_REWARD = (r"%s[^\w\n.;!?$€£]{0,3}(?:(?:bount(?:y|ies)|rewards?|prize|payout)\b|💎|💰|💵)"
                  r"(?![^\n.;!?]{0,12}?%s)" % (_AMOUNT, _AMOUNT))
+# "Paid" beside a billing period is still the price ("Subscription price paid monthly: $20", "paid $20/month").
+_PERIOD = r"(?:(?:month|week|year|quarter|annual|dai)ly\b|(?:/|\b(?:per|an?|each|every))\s*(?:mo|month|week|year|yr|quarter|day|seat|user)\b)"
+_BILLED = (r"\b(?:paid|pays?|payments?|payable)\b(?=[^\n.;!?$€£\d]{0,12}?%s|[^\n.;!?$€£\d]{0,12}?%s\s*%s)"
+           % (_PERIOD, _AMOUNT, _PERIOD))
 PRODUCT_PRICE = re.compile(r"\b(?:maker disclosure|paid (?:tool|product|software|subscription)|"
                            r"product (?:price|page)|subscription price|purchase price)\b"
-                           r"(?:(?:(?!%s)[^\n.;!?]){0,25}?(?!%s)%s)?" % (_REWARD_WORD, _NAMED_REWARD, _AMOUNT), re.I)
+                           r"(?:(?:%s|(?!%s)[^\n.;!?]){0,25}?(?!%s)%s)?" % (_BILLED, _REWARD_WORD, _NAMED_REWARD, _AMOUNT), re.I)
+# The amount can also stand right before the phrase ("$20 subscription price"), unless a reward noun
+# named it first ("Bounty $300 subscription price fix").
+PRICE_BEFORE = re.compile(r"%s\s*%s?\s*\b(?:paid (?:tool|product|software|subscription)|"
+                          r"(?:product|subscription|purchase) price)\b" % (_AMOUNT, _PERIOD), re.I)
+_NAMED_BEFORE = re.compile(r"(?:\b(?:bount(?:y|ies)|rewards?|prize|payout)\b|💎|💰|💵)[^\n.;!?$€£\d]{0,12}$", re.I)
+
+
+def _without_prices(text: str) -> str:
+    """Blank out product prices, not the lines they are on: a reward beside a price still counts. The
+    blank keeps the text's length, so the distance between a reward word and its amount is unchanged."""
+    def blank(m):  # only the few characters before the amount can hold the noun that names it
+        named = _NAMED_BEFORE.search(text[max(0, m.start() - 24):m.start()])
+        return m.group(0) if named else " " * len(m.group(0))
+    return PRODUCT_PRICE.sub(lambda m: " " * len(m.group(0)), PRICE_BEFORE.sub(blank, text))
 
 
 def offered_amounts(title: str, body: str, extra_text: str = "") -> list:
     """Cash amounts stated as this issue's reward, as [{"source", "amount", "usd"}]. Text quoted as code
     ("`We offer rewards up to $50,000`" from a README) is a quotation, not this issue's offer."""
-    title, body, extra_text = (CODE_SPAN.sub(" ", OPIRE_HELP.sub(" ", t)) for t in (title, body, extra_text))
-    # Blank out product prices, not the lines they are on: a reward beside a price still counts.
-    # The blank keeps the text's length, so the distance between a reward word and its amount is unchanged.
-    title, body, extra_text = (PRODUCT_PRICE.sub(lambda m: " " * len(m.group(0)), t) for t in (title, body, extra_text))
+    title, body, extra_text = (_without_prices(CODE_SPAN.sub(" ", OPIRE_HELP.sub(" ", t)))
+                               for t in (title, body, extra_text))
     found = [("title", m.group("a")) for m in TITLE_AMOUNT.finditer(title)]
     for source, text in (("title", title), ("body", body), ("comments", extra_text)):
         for m in OFFERED_AMOUNT.finditer(text):
@@ -787,16 +803,20 @@ AWARD_CONDITION = re.compile(r"\b(?:not|never|nobody|no one|pending|if|whether|u
                              r"will|would|could|might|should|once)\b", re.I)
 # A Markdown quote ("> ...") or a line that opens a quotation is someone else's words.
 QUOTED_LINE = re.compile(r"[^\w@>\"'“‘]*[>\"'“‘]")
-QUOTED_SPAN = re.compile(r"[\"“][^\"“”\n]*[\"”]")
+# A single quote opens a quotation only before a word and closes one only after it: "we've" and "devs'" do neither
+# from inside a word.
+QUOTED_SPAN = re.compile(r"[\"“][^\"“”\n]*[\"”]|(?<!\w)['‘](?=\S)[^\n]{0,2000}?(?<=\S)['’](?!\w)")
 # Clauses end at a semicolon or a sentence end, not at a comma: a conditional opener
 # ("Once merged, @dev has been awarded $50") stays in the clause it qualifies.
 CLAUSE_END = re.compile(r";|[.!](?=\s|$)")
 
 
-def affirmative_award(body: str) -> bool:
+def award_clauses(body: str) -> list:
+    """The clauses of a comment that state an award was made, or []."""
     # Reject conditional, negative, quoted and interrogative notices rather than matching a
     # positive-looking substring in them. A standalone affirmative notice can close the listing,
     # also when a separate clause on its line adds something ("@dev has been awarded $300; we will close this").
+    found = []
     for line in CODE_SPAN.sub(" ", body).splitlines():
         if "?" in line or QUOTED_LINE.match(line):
             continue
@@ -804,8 +824,8 @@ def affirmative_award(body: str) -> bool:
             if AWARD_CONDITION.search(clause):
                 continue
             if AWARD_NOTICE.match(re.sub(r"^[^\w@>\"']*(?:(?:the|we|have)\s+)*", "", clause, flags=re.I)):
-                return True
-    return False
+                found.append(clause)
+    return found
 
 
 def perceive_activity(row: dict, comments: list | None, now: datetime, complete: bool = True) -> Perception:
@@ -828,11 +848,13 @@ def perceive_activity(row: dict, comments: list | None, now: datetime, complete:
             last_claim = (c or {}).get("created_at") or last_claim
         if (c or {}).get("author_association") in MAINTAINER:
             maintainer_replies += 1
-        if _trusted_comment(c) and affirmative_award(body):
+        awarded = award_clauses(body) if _trusted_comment(c) else []
+        if awarded:
             # Ends this listing; an award notice is not settlement evidence for its owner.
             award = True
             award_platform = _bounty_bot(c) or award_platform
-            amount = re.search(_AMOUNT, CODE_SPAN.sub(" ", body), re.I)
+            # Only the amount in the notice itself: another in the comment may be an estimate or another issue's.
+            amount = next(filter(None, (re.search(_AMOUNT, clause, re.I) for clause in awarded)), None)
             award_usd = _usd(amount.group(0)) if amount else award_usd
     return Perception("activity", complete, {
         "comment_count": len(comments),

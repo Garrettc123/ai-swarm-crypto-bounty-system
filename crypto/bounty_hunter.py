@@ -237,10 +237,20 @@ def merge_github(pages):
 def database(path):
     Path(path).parent.mkdir(parents=True,exist_ok=True)
     con=sqlite3.connect(path)
-    con.execute("CREATE TABLE IF NOT EXISTS opportunities (id TEXT PRIMARY KEY, platform TEXT, title TEXT, url TEXT, reward_max_usd REAL, status TEXT, first_seen TEXT, last_seen TEXT)")
-    con.execute("CREATE TABLE IF NOT EXISTS scan_runs (at TEXT, source TEXT, status TEXT, found INTEGER, error TEXT)")
-    merged=canonical_github_ids(con)
-    con.commit()
+    merged=0
+    try:
+        con.execute("CREATE TABLE IF NOT EXISTS opportunities (id TEXT PRIMARY KEY, platform TEXT, title TEXT, url TEXT, reward_max_usd REAL, status TEXT, first_seen TEXT, last_seen TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS scan_runs (at TEXT, source TEXT, status TEXT, found INTEGER, error TEXT)")
+        if con.execute("SELECT 1 FROM opportunities WHERE id LIKE 'github:%' AND id!=lower(id) LIMIT 1").fetchone():
+            # Hold the write lock from the first read: two commands opening the same older database
+            # would otherwise both read the old IDs, and the second would fail on the first one's row.
+            con.execute("BEGIN IMMEDIATE")
+            merged=canonical_github_ids(con)
+        con.commit()
+    except BaseException:
+        con.rollback()
+        con.close()
+        raise
     if merged: LOG.info("stored GitHub listing IDs moved to lowercase: %d",merged)
     return con
 

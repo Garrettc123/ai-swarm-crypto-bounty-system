@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -645,6 +646,35 @@ class LiveScanRegressionTests(unittest.TestCase):
         ds = self.decide([priced, plain], FakeReader({**routes("acme", "lib", 7003), **routes("acme", "lib", 7004)}))
         self.assertEqual(ds[priced["id"]]["reward_usd"], 300)
         self.assertEqual(ds[priced["id"]]["decision"], ds[plain["id"]]["decision"])
+
+    def test_a_price_is_read_as_one_on_either_side_of_its_phrase(self):
+        def usd(title, body=""):
+            return sorted({o["usd"] for o in e.offered_amounts(title, body)})
+        # "Paid" beside a billing period describes the price, not a reward.
+        for body in ("Subscription price paid monthly: $20", "Subscription price, paid $20/month",
+                     "Purchase price paid per seat $20", "Subscription price: payment every month, $20"):
+            self.assertEqual(usd("Fix rounding", body), [], body)
+        for title in ("Fix checkout ($20 subscription price)", "Fix checkout [$20/month subscription price]",
+                      "Fix checkout (20 USD purchase price)", "Fix the $20 paid subscription"):
+            self.assertEqual(usd(title), [], title)
+        # An independent reward on the same line keeps its own amount.
+        for title, body in (("Fix checkout ($20 subscription price), $300 bounty", ""),
+                            ("[$300] Fix checkout ($20 subscription price)", ""),
+                            ("Fix checkout ($20 subscription price) [$300]", ""),
+                            ("Bounty $300 subscription price rounding", ""),
+                            ("Fix", "Bounty: $300 for the $20 subscription price bug"),
+                            ("Fix", "Subscription price paid monthly, $300 bounty for a fix"),
+                            ("Fix", "Subscription price is wrong, pays $300")):
+            self.assertEqual(usd(title, body), [300], (title, body))
+
+    def test_a_comment_full_of_prices_is_read_quickly(self):
+        # Comments are written by strangers and can be 65,000 characters long.
+        begun = time.monotonic()
+        for text in ("paid tool paid $2 ", "$2 subscription price ", "'$2 a "):
+            text *= 65000 // len(text)
+            e.offered_amounts("Fix", text)
+            e.award_clauses(text)
+        self.assertLess(time.monotonic() - begun, 5)  # it took a quarter of a minute when each price reread them all
 
     def test_offered_amount_forms(self):
         cases = {("Fix parser", "Bounty: $300"): 300, ("Fix parser", "## 💎 $250 bounty"): 250,

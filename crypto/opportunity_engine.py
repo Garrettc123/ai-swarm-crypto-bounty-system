@@ -688,21 +688,41 @@ _BILLED = (r"\b(?:paid|pays?|payments?|payable)\b(?=[^\n.;!?$€£\d]{0,12}?%s|[
            % (_PERIOD, _AMOUNT, _PERIOD))
 PRODUCT_PRICE = re.compile(r"\b(?:maker disclosure|paid (?:tool|product|software|subscription)|"
                            r"product (?:price|page)|subscription price|purchase price)\b"
-                           r"(?:(?:%s|(?!%s)[^\n.;!?]){0,25}?(?!%s)%s)?" % (_BILLED, _REWARD_WORD, _NAMED_REWARD, _AMOUNT), re.I)
-# The amount can also stand right before the phrase ("$20 subscription price"), unless a reward noun
-# named it first ("Bounty $300 subscription price fix").
-PRICE_BEFORE = re.compile(r"%s\s*%s?\s*\b(?:paid (?:tool|product|software|subscription)|"
-                          r"(?:product|subscription|purchase) price)\b" % (_AMOUNT, _PERIOD), re.I)
+                           r"(?:(?:%s|(?!%s)[^\n.;!?]){0,25}?(?!%s)(?P<price>%s))?"
+                           % (_BILLED, _REWARD_WORD, _NAMED_REWARD, _AMOUNT), re.I)
+# The amount can also stand right before the phrase ("$20 subscription price", "$20 or $200 subscription
+# price"), unless a reward noun named it first ("Bounty $300 subscription price fix").
+PRICE_BEFORE = re.compile(r"(?:%s\s*%s?\s*(?:\bor\b|\bto\b|[-–/])\s*){0,4}(?P<price>%s)\s*%s?\s*"
+                          r"\b(?:paid (?:tool|product|software|subscription)|"
+                          r"(?:product|subscription|purchase) price)\b" % (_AMOUNT, _PERIOD, _AMOUNT, _PERIOD), re.I)
+# A price is often one of several ("$20/month or $200/year, paid monthly"). The next amount is a price too,
+# unless a reward word after it claims it ("price $20, and $300 paid for a fix"): one that isn't about billing
+# and brings no amount of its own. Beside a billing period, only a reward noun claims it.
+_CLAIM = r"[^\n.;!?$€£\d]{0,25}?%s(?![^\n.;!?]{0,12}?" + _AMOUNT + ")"
+_CLAIMED = _CLAIM % (r"(?!%s|payments?\b(?!\s+(?:for|on|upon|once|when|after|if)\b))%s" % (_BILLED, _REWARD_WORD))
+_NOUN_CLAIMED = _CLAIM % r"(?:\b(?:bount(?:y|ies)|rewards?|prize|payout|awarded)\b|💎|💰|💵)"
+_GAP = r"(?:%s|(?!%s)[^\n.!?$€£\[\]%%s]){1,40}?" % (_BILLED, _REWARD_WORD)
+NEXT_PRICE = re.compile(r"(?:%s(?=%s\s*%s)(?!%s\s*%s%s)|%s(?!%s%s))%s" % (
+    _GAP % "", _AMOUNT, _PERIOD, _AMOUNT, _PERIOD, _NOUN_CLAIMED, _GAP % "()", _AMOUNT, _CLAIMED, _AMOUNT), re.I)
 _NAMED_BEFORE = re.compile(r"(?:\b(?:bount(?:y|ies)|rewards?|prize|payout)\b|💎|💰|💵)[^\n.;!?$€£\d]{0,12}$", re.I)
 
 
 def _without_prices(text: str) -> str:
     """Blank out product prices, not the lines they are on: a reward beside a price still counts. The
     blank keeps the text's length, so the distance between a reward word and its amount is unchanged."""
-    def blank(m):  # only the few characters before the amount can hold the noun that names it
-        named = _NAMED_BEFORE.search(text[max(0, m.start() - 24):m.start()])
-        return m.group(0) if named else " " * len(m.group(0))
-    return PRODUCT_PRICE.sub(lambda m: " " * len(m.group(0)), PRICE_BEFORE.sub(blank, text))
+    for pattern in (PRICE_BEFORE, PRODUCT_PRICE):
+        out, done, pos = [], 0, 0
+        while m := pattern.search(text, pos):
+            pos = m.end()
+            # Only the few characters before the amount can hold the noun that names it.
+            if pattern is PRICE_BEFORE and _NAMED_BEFORE.search(text[max(0, m.start() - 24):m.start()]):
+                continue
+            while m["price"] and (more := NEXT_PRICE.match(text, pos)):
+                pos = more.end()
+            out += [text[done:m.start()], " " * (pos - m.start())]
+            done = pos
+        text = "".join(out) + text[done:]
+    return text
 
 
 def offered_amounts(title: str, body: str, extra_text: str = "") -> list:

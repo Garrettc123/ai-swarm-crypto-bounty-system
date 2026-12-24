@@ -667,10 +667,40 @@ class LiveScanRegressionTests(unittest.TestCase):
                             ("Fix", "Subscription price is wrong, pays $300")):
             self.assertEqual(usd(title, body), [300], (title, body))
 
+    def test_every_price_in_a_list_of_prices_is_a_price(self):
+        def usd(title, body=""):
+            return sorted({o["usd"] for o in e.offered_amounts(title, body)})
+        for body in ("Subscription price: $20/month or $200/year, paid monthly",
+                     "Subscription price: $20 paid monthly, $200 paid yearly",
+                     "Subscription price: $20/month; $200/year paid upfront",
+                     "Subscription price: $20/month ($200/year), paid monthly",
+                     "Subscription price: 20 USD or 200 USD paid yearly",
+                     "Product price: $20, $50 or $90 paid per seat", "Paid tool, US$9 or US$90 paid yearly",
+                     "Subscription price: $20 for 1 seat or $90 for 5 seats, paid monthly",
+                     "Subscription price $20 or $200 payment fails"):
+            self.assertEqual(usd("Fix rounding", body), [], body)
+        for title in ("Fix checkout ($20 or $200 subscription price)", "Fix checkout ($20 subscription price or $200/year)",
+                      "Fix checkout (subscription price $20 or $200)", "Fix checkout ($20 or $30 paid tool)"):
+            self.assertEqual(usd(title), [], title)
+        # A reward after the prices keeps its amount, and none of theirs.
+        for body in ("Subscription price $20 or $200, reward $300", "Subscription price: $20 or $200, pays $300",
+                     "Subscription price $20 or $200, bounty $300 paid monthly", "Subscription price $20 or $300 bounty",
+                     "Subscription price $20 and $300 paid for a fix", "Purchase price $40; $300 paid on merge",
+                     "Subscription price $20, and $300 payment for a fix",
+                     "Subscription price $20/month or $200/year. Bounty: $300",
+                     "Subscription price $20/month or $300/month bounty", "Bounty $300 or $20 subscription price credit"):
+            self.assertEqual(usd("Fix rounding", body), [300], body)
+        for title in ("Fix checkout (subscription price $20) [$300]", "Fix subscription price $20 [$300]"):
+            self.assertEqual(usd(title), [300], title)  # a bracket ends the list of prices
+        # The listing is not ranked as one that offers cash.
+        priced = row(7005, "Fix rounding", body="Subscription price: $20/month or $200/year, paid monthly")
+        ds = self.decide([priced], FakeReader(routes("acme", "lib", 7005)))
+        self.assertIsNone(ds[priced["id"]]["reward_usd"])
+
     def test_a_comment_full_of_prices_is_read_quickly(self):
         # Comments are written by strangers and can be 65,000 characters long.
         begun = time.monotonic()
-        for text in ("paid tool paid $2 ", "$2 subscription price ", "'$2 a "):
+        for text in ("paid tool paid $2 ", "$2 subscription price ", "'$2 a ", "$2 or ", "subscription price $2 or $2 "):
             text *= 65000 // len(text)
             e.offered_amounts("Fix", text)
             e.award_clauses(text)
